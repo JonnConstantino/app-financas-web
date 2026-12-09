@@ -1,0 +1,44 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  centsToInputValue,
+  formatCentsBrl,
+  parseBrlToCentsString,
+  shiftYearMonth,
+  splitInstallmentsCents,
+} from "../lib/money";
+
+describe("money utilities (BigInt exact cents parity)", () => {
+  it("parses Brazilian and standard currency inputs without floating point errors", () => {
+    expect(parseBrlToCentsString("1.234,56")).toBe("123456");
+    expect(parseBrlToCentsString("R$ 99,9")).toBe("9990");
+    expect(parseBrlToCentsString("100")).toBe("10000");
+    expect(parseBrlToCentsString("1234.56")).toBe("123456");
+    expect(parseBrlToCentsString("1.000.000")).toBe("100000000");
+    expect(parseBrlToCentsString("-50,25", { allowNegative: true })).toBe("-5025");
+    expect(parseBrlToCentsString("-50,25", { allowNegative: false })).toBeNull();
+    expect(parseBrlToCentsString("0,00", { allowZero: false })).toBeNull();
+    expect(parseBrlToCentsString("9999999999,99")).toBeNull(); // exceeds MAX_CENTS
+    expect(parseBrlToCentsString("abc")).toBeNull();
+  });
+
+  it("formats BRL exactly and respects hideValues mask", () => {
+    expect(formatCentsBrl("123456")).toBe("R$ 1.234,56");
+    expect(formatCentsBrl("-5005")).toBe("-R$ 50,05");
+    expect(formatCentsBrl("0")).toBe("R$ 0,00");
+    expect(formatCentsBrl("99999999999")).toBe("R$ 999.999.999,99");
+    expect(formatCentsBrl("123456", true)).toBe("R$ •••••");
+    expect(centsToInputValue("12345")).toBe("123,45");
+  });
+
+  it("splits installments deterministically matching Kotlin/Python remainder rules", () => {
+    expect(splitInstallmentsCents("10000", 3)).toEqual(["3334", "3333", "3333"]);
+    expect(splitInstallmentsCents("20001", 2)).toEqual(["10001", "10000"]);
+    expect(splitInstallmentsCents("100", 4)).toEqual(["25", "25", "25", "25"]);
+  });
+
+  it("shifts YearMonth safely across year boundaries", () => {
+    expect(shiftYearMonth("2026-12", 1)).toBe("2027-01");
+    expect(shiftYearMonth("2026-01", -1)).toBe("2025-12");
+  });
+});

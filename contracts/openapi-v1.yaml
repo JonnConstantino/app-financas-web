@@ -1,0 +1,1381 @@
+openapi: 3.1.0
+info:
+  title: Meu App de Finanças — API Local & Contrato Sync v1
+  version: 1.0.0
+  x-contract-frozen: true
+  x-frozen-date: "2026-12-09"
+  x-android-reference-sha: "82578f4c3efba87484865dfa2739691d165bf4f6"
+  description: >
+    Especificação OpenAPI v1 normativa para app-financas-web e app-financas-android.
+    Referência Android: JonnConstantino/app-financas-android @ 82578f4c3efba87484865dfa2739691d165bf4f6.
+    Convenções obrigatórias:
+      - Valores monetários sempre em centavos inteiros serializados como string decimal assinada (sem float),
+        dentro de [-99999999999, 99999999999] (MAX_CENTS).
+      - Datas financeiras ISO YYYY-MM-DD; competências YYYY-MM; horas HH:mm[:ss] anuláveis; timestamps UTC RFC3339.
+      - Revisões e cursores serializados como strings decimais inteiras não negativas.
+      - Sessão web usa cookie HttpOnly + Secure + SameSite=Lax + CSRF (X-CSRF-Token + Origin).
+      - Dispositivos sincronizados usam Authorization: Bearer <device-token> (escopo separado da sessão web).
+
+servers:
+  - url: https://financas.home.arpa/api/v1
+    description: Servidor LAN local via Caddy HTTPS (URL configurável)
+
+tags:
+  - name: Health
+  - name: Auth
+  - name: Devices
+  - name: Sync
+  - name: Finance
+  - name: Backup
+
+components:
+  securitySchemes:
+    WebSessionCookie:
+      type: apiKey
+      in: cookie
+      name: financas_session
+      description: Cookie HttpOnly, Secure, SameSite=Lax emitido em POST /auth/login. Métodos mutáveis exigem também cabeçalho X-CSRF-Token e Origin válido.
+    DeviceBearerAuth:
+      type: http
+      scheme: bearer
+      description: Token opaco de alta entropia emitido em POST /devices/pair, armazenado apenas como hash SHA-256 no servidor e revogável individualmente.
+
+  schemas:
+    UuidString:
+      type: string
+      format: uuid
+      example: "550e8400-e29b-41d4-a716-446655440000"
+
+    MoneyCentsString:
+      type: string
+      pattern: "^-?(0|[1-9][0-9]{0,10})$"
+      description: Centavos inteiros assinados como string decimal dentro de [-99999999999, 99999999999]. Nunca usar float.
+      example: "1250"
+
+    PositiveMoneyCentsString:
+      type: string
+      pattern: "^[1-9][0-9]{0,10}$"
+      description: Centavos inteiros estritamente positivos como string decimal dentro de [1, 99999999999].
+      example: "10000"
+
+    IsoDate:
+      type: string
+      format: date
+      pattern: "^\\d{4}-\\d{2}-\\d{2}$"
+      example: "2026-12-09"
+
+    IsoTimeNullable:
+      type: ["string", "null"]
+      pattern: "^([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d)?$"
+      example: "14:30"
+
+    YearMonthString:
+      type: string
+      pattern: "^\\d{4}-(0[1-9]|1[0-2])$"
+      example: "2026-12"
+
+    UtcTimestamp:
+      type: string
+      format: date-time
+      example: "2026-12-09T12:00:00Z"
+
+    DecimalRevisionString:
+      type: string
+      pattern: "^(0|[1-9][0-9]{0,18})$"
+      description: Revisão inteira monotônica atribuída pelo servidor (string decimal).
+      example: "7"
+
+    ExpectedRevisionValue:
+      type: string
+      pattern: "^((0|[1-9][0-9]{0,18})|\\$ref:[0-9a-fA-F-]{36}:[a-z_]+:[0-9a-fA-F-]{36})$"
+      description: >
+        Revisão inteira decimal esperada ("0" para inexistente/novo, "7" para revisão atual)
+        OU referência simbólica "$ref:<operationId>:<entityType>:<entityId>" resolvida no servidor
+        a partir de operação predecessora listada em dependsOn.
+      example: "$ref:11111111-1111-4111-8111-111111111111:account:22222222-2222-4222-8222-222222222222"
+
+    EntityType:
+      type: string
+      enum:
+        - account
+        - credit_card
+        - category
+        - transaction
+        - transfer
+        - credit_purchase
+        - invoice
+        - credit_installment
+        - invoice_payment
+        - invoice_allocation
+        - credit_adjustment
+        - loan
+        - loan_installment
+        - loan_payment
+        - loan_adjustment
+        - recurring_rule
+        - recurring_occurrence
+        - budget
+        - goal
+        - goal_reservation_event
+        - reminder_preference
+
+    ErrorResponse:
+      type: object
+      required: [code, message, details, requestId]
+      properties:
+        code:
+          type: string
+          example: "VALIDATION_ERROR"
+        message:
+          type: string
+          example: "Os dados enviados são inválidos."
+        details:
+          type: ["object", "array", "null"]
+        requestId:
+          type: string
+          example: "req_01jfd9a2c4"
+
+    HealthResponse:
+      type: object
+      required: [service, protocolVersion]
+      additionalProperties: false
+      properties:
+        service:
+          type: string
+          const: "financas"
+        protocolVersion:
+          type: integer
+          const: 1
+
+    OwnerProfile:
+      type: object
+      required: [id, username, displayName, financialTimezone, createdAt, updatedAt]
+      properties:
+        id:
+          $ref: "#/components/schemas/UuidString"
+        username:
+          type: string
+        displayName:
+          type: string
+        financialTimezone:
+          type: string
+          example: "America/Sao_Paulo"
+        createdAt:
+          $ref: "#/components/schemas/UtcTimestamp"
+        updatedAt:
+          $ref: "#/components/schemas/UtcTimestamp"
+
+    DatasetSummary:
+      type: object
+      required: [datasetId, epoch, protocolVersion, schemaVersion, initialized, currentCursor]
+      properties:
+        datasetId:
+          $ref: "#/components/schemas/UuidString"
+        epoch:
+          $ref: "#/components/schemas/UuidString"
+        protocolVersion:
+          type: integer
+          const: 1
+        schemaVersion:
+          type: integer
+          example: 1
+        initialized:
+          type: boolean
+        currentCursor:
+          $ref: "#/components/schemas/DecimalRevisionString"
+
+    SessionStatusResponse:
+      type: object
+      required: [authenticated, ownerInitialized]
+      properties:
+        authenticated:
+          type: boolean
+        ownerInitialized:
+          type: boolean
+        csrfToken:
+          type: ["string", "null"]
+        owner:
+          oneOf:
+            - $ref: "#/components/schemas/OwnerProfile"
+            - type: "null"
+        dataset:
+          oneOf:
+            - $ref: "#/components/schemas/DatasetSummary"
+            - type: "null"
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 2
+          maxLength: 64
+        password:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    PasswordChangeRequest:
+      type: object
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword:
+          type: string
+          minLength: 1
+          maxLength: 256
+        newPassword:
+          type: string
+          minLength: 12
+          maxLength: 256
+
+    ProfileUpdateRequest:
+      type: object
+      properties:
+        displayName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        financialTimezone:
+          type: string
+          example: "America/Sao_Paulo"
+
+    CreatePairingCodeRequest:
+      type: object
+      properties:
+        label:
+          type: ["string", "null"]
+          maxLength: 80
+          example: "Moto G84 (Jhonatan)"
+        ttlSeconds:
+          type: integer
+          minimum: 60
+          maximum: 900
+          default: 300
+
+    PairingCodeCreatedResponse:
+      type: object
+      required: [id, code, label, expiresAt, createdAt]
+      properties:
+        id:
+          $ref: "#/components/schemas/UuidString"
+        code:
+          type: string
+          description: Código temporário de uso único, retornado apenas no momento da criação.
+          example: "ABCD-EFGH-2345"
+        label:
+          type: ["string", "null"]
+        expiresAt:
+          $ref: "#/components/schemas/UtcTimestamp"
+        createdAt:
+          $ref: "#/components/schemas/UtcTimestamp"
+
+    PairingCodeSummary:
+      type: object
+      required: [id, label, status, expiresAt, createdAt]
+      properties:
+        id:
+          $ref: "#/components/schemas/UuidString"
+        label:
+          type: ["string", "null"]
+        status:
+          type: string
+          enum: [active, consumed, revoked, expired]
+        expiresAt:
+          $ref: "#/components/schemas/UtcTimestamp"
+        createdAt:
+          $ref: "#/components/schemas/UtcTimestamp"
+        consumedAt:
+          oneOf:
+            - $ref: "#/components/schemas/UtcTimestamp"
+            - type: "null"
+
+    PairDeviceRequest:
+      type: object
+      required: [pairingCode, deviceId, name, protocolVersion]
+      properties:
+        pairingCode:
+          type: string
+          minLength: 8
+          maxLength: 64
+          example: "ABCD-EFGH-2345"
+        deviceId:
+          $ref: "#/components/schemas/UuidString"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 100
+          example: "Moto G84 5G"
+        platform:
+          type: string
+          maxLength: 32
+          default: "android"
+        protocolVersion:
+          type: integer
+          const: 1
+
+    PairDeviceResponse:
+      type: object
+      required: [deviceId, token, datasetId, epoch, protocolVersion, schemaVersion]
+      properties:
+        deviceId:
+          $ref: "#/components/schemas/UuidString"
+        token:
+          type: string
+          description: Token Bearer de alta entropia; exibido somente na resposta de pareamento.
+        datasetId:
+          $ref: "#/components/schemas/UuidString"
+        epoch:
+          $ref: "#/components/schemas/UuidString"
+        protocolVersion:
+          type: integer
+          const: 1
+        schemaVersion:
+          type: integer
+          example: 1
+
+    DeviceSummary:
+      type: object
+      required: [id, name, platform, protocolVersion, status, pairedAt]
+      properties:
+        id:
+          $ref: "#/components/schemas/UuidString"
+        name:
+          type: string
+        platform:
+          type: string
+        protocolVersion:
+          type: integer
+        status:
+          type: string
+          enum: [active, revoked]
+        pairedAt:
+          $ref: "#/components/schemas/UtcTimestamp"
+        lastSeenAt:
+          oneOf:
+            - $ref: "#/components/schemas/UtcTimestamp"
+            - type: "null"
+        lastSyncAt:
+          oneOf:
+            - $ref: "#/components/schemas/UtcTimestamp"
+            - type: "null"
+        lastCursor:
+          oneOf:
+            - $ref: "#/components/schemas/DecimalRevisionString"
+            - type: "null"
+        revokedAt:
+          oneOf:
+            - $ref: "#/components/schemas/UtcTimestamp"
+            - type: "null"
+
+    SyncStatusResponse:
+      type: object
+      required: [service, protocolVersion, schemaVersion, datasetId, epoch, initialized, currentCursor, serverTimeUtc]
+      properties:
+        service:
+          type: string
+          const: "financas"
+        protocolVersion:
+          type: integer
+          const: 1
+        schemaVersion:
+          type: integer
+        datasetId:
+          $ref: "#/components/schemas/UuidString"
+        epoch:
+          $ref: "#/components/schemas/UuidString"
+        initialized:
+          type: boolean
+        currentCursor:
+          $ref: "#/components/schemas/DecimalRevisionString"
+        serverTimeUtc:
+          $ref: "#/components/schemas/UtcTimestamp"
+
+    ExpectedRevision:
+      type: object
+      required: [type, id, revision]
+      properties:
+        type:
+          $ref: "#/components/schemas/EntityType"
+        id:
+          $ref: "#/components/schemas/UuidString"
+        revision:
+          $ref: "#/components/schemas/ExpectedRevisionValue"
+
+    SyncChange:
+      type: object
+      required: [type, id, revision, deleted, data]
+      properties:
+        type:
+          $ref: "#/components/schemas/EntityType"
+        id:
+          $ref: "#/components/schemas/UuidString"
+        revision:
+          $ref: "#/components/schemas/DecimalRevisionString"
+        deleted:
+          type: boolean
+        data:
+          type: ["object", "null"]
+          description: Objeto completo normalizado em upsert (deleted=false) ou null em tombstone (deleted=true).
+
+    SyncOperationEnvelope:
+      type: object
+      required: [operationId, commandVersion, command, dependsOn, expectedRevisions, payload]
+      properties:
+        operationId:
+          $ref: "#/components/schemas/UuidString"
+        commandVersion:
+          type: integer
+          const: 1
+        command:
+          type: string
+          description: Nome canônico no catálogo contracts/command-catalog-v1.json.
+          example: "directTransaction.create"
+        dependsOn:
+          type: array
+          items:
+            $ref: "#/components/schemas/UuidString"
+        expectedRevisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExpectedRevision"
+        payload:
+          type: object
+          additionalProperties: true
+
+    SyncPushRequest:
+      type: object
+      required: [protocolVersion, datasetId, epoch, deviceId, operations]
+      properties:
+        protocolVersion:
+          type: integer
+          const: 1
+        datasetId:
+          $ref: "#/components/schemas/UuidString"
+        epoch:
+          $ref: "#/components/schemas/UuidString"
+        deviceId:
+          $ref: "#/components/schemas/UuidString"
+        operations:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/SyncOperationEnvelope"
+
+    SyncOperationResult:
+      type: object
+      required: [operationId, status]
+      properties:
+        operationId:
+          $ref: "#/components/schemas/UuidString"
+        status:
+          type: string
+          enum: [applied, conflict, rejected, dependency_failed]
+        duplicate:
+          type: boolean
+          default: false
+        commitCursor:
+          oneOf:
+            - $ref: "#/components/schemas/DecimalRevisionString"
+            - type: "null"
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncChange"
+        error:
+          oneOf:
+            - $ref: "#/components/schemas/ErrorResponse"
+            - type: "null"
+        currentStates:
+          type: array
+          description: Revisões/estados atuais relevantes quando status=conflict.
+          items:
+            $ref: "#/components/schemas/SyncChange"
+
+    SyncPushResponse:
+      type: object
+      required: [protocolVersion, datasetId, epoch, currentCursor, results]
+      properties:
+        protocolVersion:
+          type: integer
+          const: 1
+        datasetId:
+          $ref: "#/components/schemas/UuidString"
+        epoch:
+          $ref: "#/components/schemas/UuidString"
+        currentCursor:
+          $ref: "#/components/schemas/DecimalRevisionString"
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncOperationResult"
+
+    SyncCommit:
+      type: object
+      required: [cursor, operationId, committedAt, changes]
+      properties:
+        cursor:
+          $ref: "#/components/schemas/DecimalRevisionString"
+        operationId:
+          $ref: "#/components/schemas/UuidString"
+        deviceId:
+          oneOf:
+            - $ref: "#/components/schemas/UuidString"
+            - type: "null"
+        committedAt:
+          $ref: "#/components/schemas/UtcTimestamp"
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncChange"
+
+    SyncPullResponse:
+      type: object
+      required: [protocolVersion, datasetId, epoch, nextCursor, hasMore, commits]
+      properties:
+        protocolVersion:
+          type: integer
+          const: 1
+        datasetId:
+          $ref: "#/components/schemas/UuidString"
+        epoch:
+          $ref: "#/components/schemas/UuidString"
+        nextCursor:
+          $ref: "#/components/schemas/DecimalRevisionString"
+        hasMore:
+          type: boolean
+        commits:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncCommit"
+
+    SyncSnapshotPayload:
+      type: object
+      required:
+        - accounts
+        - creditCards
+        - categories
+        - transactions
+        - transfers
+        - creditPurchases
+        - invoices
+        - creditInstallments
+        - invoicePayments
+        - invoiceAllocations
+        - creditAdjustments
+        - loans
+        - loanInstallments
+        - loanPayments
+        - loanAdjustments
+        - recurringRules
+        - recurringOccurrences
+        - budgets
+        - goals
+        - goalReservationEvents
+      properties:
+        accounts: { type: array, items: { type: object } }
+        creditCards: { type: array, items: { type: object } }
+        categories: { type: array, items: { type: object } }
+        transactions: { type: array, items: { type: object } }
+        transfers: { type: array, items: { type: object } }
+        creditPurchases: { type: array, items: { type: object } }
+        invoices: { type: array, items: { type: object } }
+        creditInstallments: { type: array, items: { type: object } }
+        invoicePayments: { type: array, items: { type: object } }
+        invoiceAllocations: { type: array, items: { type: object } }
+        creditAdjustments: { type: array, items: { type: object } }
+        loans: { type: array, items: { type: object } }
+        loanInstallments: { type: array, items: { type: object } }
+        loanPayments: { type: array, items: { type: object } }
+        loanAdjustments: { type: array, items: { type: object } }
+        recurringRules: { type: array, items: { type: object } }
+        recurringOccurrences: { type: array, items: { type: object } }
+        budgets: { type: array, items: { type: object } }
+        goals: { type: array, items: { type: object } }
+        goalReservationEvents: { type: array, items: { type: object } }
+        reminderPreferences: { type: array, items: { type: object } }
+
+    SyncBootstrapRequest:
+      type: object
+      required: [protocolVersion, mode, datasetId, epoch, operationId]
+      properties:
+        protocolVersion:
+          type: integer
+          const: 1
+        mode:
+          type: string
+          enum: [seed, join]
+        datasetId:
+          $ref: "#/components/schemas/UuidString"
+        epoch:
+          $ref: "#/components/schemas/UuidString"
+        operationId:
+          $ref: "#/components/schemas/UuidString"
+        snapshot:
+          oneOf:
+            - $ref: "#/components/schemas/SyncSnapshotPayload"
+            - type: "null"
+          description: Obrigatório quando mode=seed; omitido/nulo quando mode=join.
+
+    SyncBootstrapResponse:
+      type: object
+      required: [protocolVersion, schemaVersion, mode, datasetId, epoch, initialized, cursor]
+      properties:
+        protocolVersion:
+          type: integer
+          const: 1
+        schemaVersion:
+          type: integer
+        mode:
+          type: string
+          enum: [seed, join]
+        datasetId:
+          $ref: "#/components/schemas/UuidString"
+        epoch:
+          $ref: "#/components/schemas/UuidString"
+        initialized:
+          type: boolean
+        cursor:
+          $ref: "#/components/schemas/DecimalRevisionString"
+        snapshot:
+          oneOf:
+            - $ref: "#/components/schemas/SyncSnapshotPayload"
+            - type: "null"
+        revisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExpectedRevision"
+
+    ReportedConflictInput:
+      type: object
+      required: [operationId, entityType, entityId, command, summary]
+      properties:
+        operationId:
+          $ref: "#/components/schemas/UuidString"
+        entityType:
+          $ref: "#/components/schemas/EntityType"
+        entityId:
+          $ref: "#/components/schemas/UuidString"
+        command:
+          type: string
+        expectedRevision:
+          oneOf:
+            - $ref: "#/components/schemas/DecimalRevisionString"
+            - type: "null"
+        serverRevision:
+          oneOf:
+            - $ref: "#/components/schemas/DecimalRevisionString"
+            - type: "null"
+        summary:
+          type: string
+          maxLength: 300
+        resolved:
+          type: boolean
+          default: false
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Verificação mínima de saúde do serviço (sem dados privados)
+      responses:
+        "200":
+          description: Serviço operacional
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /auth/session:
+    get:
+      tags: [Auth]
+      summary: Retorna estado da sessão web atual e metadados do dataset
+      responses:
+        "200":
+          description: Estado da sessão
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionStatusResponse"
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Autentica proprietário local e emite cookies HttpOnly + CSRF
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Sessão iniciada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionStatusResponse"
+        "401":
+          description: Credenciais inválidas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Limite de tentativas excedido
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      security:
+        - WebSessionCookie: []
+      summary: Encerra a sessão web atual
+      responses:
+        "200":
+          description: Sessão encerrada
+
+  /auth/logout-all:
+    post:
+      tags: [Auth]
+      security:
+        - WebSessionCookie: []
+      summary: Revoga todas as sessões web ativas do proprietário
+      responses:
+        "200":
+          description: Todas as sessões revogadas
+
+  /auth/password:
+    post:
+      tags: [Auth]
+      security:
+        - WebSessionCookie: []
+      summary: Altera a senha do proprietário e rotaciona sessões
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordChangeRequest"
+      responses:
+        "200":
+          description: Senha atualizada
+        "401":
+          description: Senha atual incorreta ou não autenticado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Nova senha não atende política mínima
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /auth/profile:
+    patch:
+      tags: [Auth]
+      security:
+        - WebSessionCookie: []
+      summary: Atualiza nome de exibição e fuso financeiro configurável
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ProfileUpdateRequest"
+      responses:
+        "200":
+          description: Perfil atualizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OwnerProfile"
+
+  /devices/pairing-codes:
+    get:
+      tags: [Devices]
+      security:
+        - WebSessionCookie: []
+      summary: Lista códigos de pareamento recentes (sem expor o segredo)
+      responses:
+        "200":
+          description: Lista de códigos
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PairingCodeSummary"
+    post:
+      tags: [Devices]
+      security:
+        - WebSessionCookie: []
+      summary: Gera código temporário de uso único para parear dispositivo Android
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePairingCodeRequest"
+      responses:
+        "201":
+          description: Código de pareamento criado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PairingCodeCreatedResponse"
+
+  /devices/pairing-codes/{codeId}:
+    delete:
+      tags: [Devices]
+      security:
+        - WebSessionCookie: []
+      summary: Revoga um código de pareamento ainda não utilizado
+      parameters:
+        - name: codeId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/UuidString"
+      responses:
+        "200":
+          description: Código revogado
+
+  /devices/pair:
+    post:
+      tags: [Devices]
+      summary: Troca código temporário de uso único por token Bearer de dispositivo
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PairDeviceRequest"
+      responses:
+        "200":
+          description: Dispositivo pareado com sucesso
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PairDeviceResponse"
+        "401":
+          description: Código inválido, expirado ou já utilizado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Versão de protocolo ou payload inválido
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Limite de tentativas excedido
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /devices:
+    get:
+      tags: [Devices]
+      security:
+        - WebSessionCookie: []
+      summary: Lista todos os dispositivos pareados e revogados
+      responses:
+        "200":
+          description: Lista de dispositivos
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DeviceSummary"
+
+  /devices/{deviceId}/revoke:
+    post:
+      tags: [Devices]
+      security:
+        - WebSessionCookie: []
+      summary: Revoga imediatamente o token de um dispositivo sem apagar dados financeiros
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/UuidString"
+      responses:
+        "200":
+          description: Dispositivo revogado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeviceSummary"
+
+  /sync/status:
+    get:
+      tags: [Sync]
+      security:
+        - DeviceBearerAuth: []
+      summary: Retorna versões, identidade dataset/epoch, estado inicializado e cursor atual
+      responses:
+        "200":
+          description: Status de sincronização
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncStatusResponse"
+        "401":
+          description: Token ausente, inválido ou revogado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /sync/bootstrap:
+    post:
+      tags: [Sync]
+      security:
+        - DeviceBearerAuth: []
+      summary: Inicialização explícita por seed (servidor vazio) ou join (servidor inicializado)
+      description: Contrato normativo Fase 2. Seed nunca sobrescreve servidor inicializado (409).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncBootstrapRequest"
+      responses:
+        "200":
+          description: Bootstrap concluído
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncBootstrapResponse"
+        "409":
+          description: Conflito de estado (servidor já inicializado, dataset/epoch divergente ou reutilização de operationId com payload distinto)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Snapshot excede limite configurado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Snapshot inválido ou integridade referencial violada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /sync/push:
+    post:
+      tags: [Sync]
+      security:
+        - DeviceBearerAuth: []
+      summary: Submete lote ordenado de comandos semânticos versionados (execução atômica por operação)
+      description: Contrato normativo Fase 2. Resposta válida retorna HTTP 200 com resultado individualizado por operação.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SyncPushRequest"
+      responses:
+        "200":
+          description: Resultados individualizados por operação
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncPushResponse"
+        "409":
+          description: Divergência de datasetId ou epoch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "413":
+          description: Payload excede limite máximo
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Envelope inválido ou versão de protocolo incompatível
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /sync/pull:
+    get:
+      tags: [Sync]
+      security:
+        - DeviceBearerAuth: []
+      summary: Retorna página ordenada de commits atômicos completos após o cursor informado
+      description: Contrato normativo Fase 2. Nunca divide um commit no meio; cursor exclusivo.
+      parameters:
+        - name: cursor
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/DecimalRevisionString"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: datasetId
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/UuidString"
+        - name: epoch
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/UuidString"
+      responses:
+        "200":
+          description: Página de commits
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncPullResponse"
+        "409":
+          description: Cursor inválido/futuro ou divergência de datasetId/epoch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /sync/operations/{operationId}:
+    get:
+      tags: [Sync]
+      security:
+        - DeviceBearerAuth: []
+      summary: Consulta resultado persistido de uma operação para resolver resposta perdida pós-timeout
+      parameters:
+        - name: operationId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/UuidString"
+      responses:
+        "200":
+          description: Resultado persistido da operação
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncOperationResult"
+        "404":
+          description: Operação não registrada no servidor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /sync/conflicts:
+    post:
+      tags: [Sync]
+      security:
+        - DeviceBearerAuth: []
+      summary: Reporta metadados mínimos de conflito detectado no Android para visibilidade na web
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReportedConflictInput"
+      responses:
+        "200":
+          description: Conflito registrado/atualizado
+
+  /commands:
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Executa comando semântico versionado da web (mesmo pipeline transacional + journal do sync)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            $ref: "#/components/schemas/UuidString"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [command, payload]
+              properties:
+                operationId: { $ref: "#/components/schemas/UuidString" }
+                commandVersion: { type: integer, const: 1 }
+                command: { type: string }
+                dependsOn: { type: array, items: { $ref: "#/components/schemas/UuidString" } }
+                expectedRevisions: { type: array, items: { $ref: "#/components/schemas/ExpectedRevision" } }
+                payload: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: Comando aplicado e commit registrado no journal
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncOperationResult"
+        "409":
+          description: Conflito de revisão ou semântico (sem sobrescrever)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "422":
+          description: Dados ou invariantes inválidos
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /dashboard:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Resumo consolidado (saldos, relatório do período, comparativo, compromissos, orçamentos e metas)
+      responses:
+        "200":
+          description: Dashboard calculado pelos motores financeiros Python
+
+  /reports/period:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Relatório financeiro nos modos BUDGET, CASH ou PURCHASES (sem truncar estornos líquidos negativos)
+      responses:
+        "200":
+          description: Relatório do período
+
+  /calendar:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Heatmap mensal e painel diário nos modos BUDGET ou PURCHASES
+      responses:
+        "200":
+          description: Resumo mensal do calendário
+
+  /planning/budgets:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Orçamentos mensais efetivos com herança e alertas 80%/100%
+      responses:
+        "200":
+          description: Orçamentos do mês
+
+  /planning/projection:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Projeção de fluxo de caixa 1..12 meses com cenário de orçamento opcional e detecção de queda negativa intramês
+      responses:
+        "200":
+          description: Relatório de projeção
+
+  /planning/goals:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Metas e caixinhas virtuais com alocações históricas por conta
+      responses:
+        "200":
+          description: Resumo de metas
+
+  /accounts:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista contas com saldo atual, reservado, livre e revisão
+      responses:
+        "200":
+          description: Lista de contas
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Cria conta via comando account.create + journal
+      responses:
+        "200":
+          description: Conta criada
+
+  /categories:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista categorias com revisão
+      responses:
+        "200":
+          description: Lista de categorias
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Cria categoria via comando category.create + journal
+      responses:
+        "200":
+          description: Categoria criada
+
+  /transactions:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista paginada, filtrável, pesquisável e ordenável de lançamentos
+      responses:
+        "200":
+          description: Página de lançamentos
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Cria receita ou despesa direta via directTransaction.create + journal
+      responses:
+        "200":
+          description: Lançamento criado
+
+  /transfers:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista transferências atômicas
+      responses:
+        "200":
+          description: Lista de transferências
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Cria transferência atômica via transfer.create + journal
+      responses:
+        "200":
+          description: Transferência criada
+
+  /credit-cards:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista cartões com dívida aberta e limite disponível estimado
+      responses:
+        "200":
+          description: Lista de cartões
+
+  /invoices:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista faturas com status derivado, bruto, estornos, líquido, pago e restante
+      responses:
+        "200":
+          description: Lista de faturas
+
+  /loans:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista empréstimos com progresso e parcelas
+      responses:
+        "200":
+          description: Lista de empréstimos
+
+  /recurring-rules:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista regras recorrentes e ocorrências com revisões
+      responses:
+        "200":
+          description: Regras e ocorrências
+
+  /reminders/evaluate:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Avalia alertas determinísticos de vencimentos, orçamento e backup
+      responses:
+        "200":
+          description: Lista de alertas
+
+  /conflicts:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista metadados de conflitos reportados por dispositivos Android
+      responses:
+        "200":
+          description: Lista de conflitos
+
+  /backup/export:
+    post:
+      tags: [Backup]
+      security:
+        - WebSessionCookie: []
+      summary: Exporta backup portável MY_FINANCE_BACKUP v1 compatível com Android (AES-256-GCM + PBKDF2)
+      responses:
+        "200":
+          description: Envelope JSON de backup
+
+  /backup/preview:
+    post:
+      tags: [Backup]
+      security:
+        - WebSessionCookie: []
+      summary: Valida integridade de backup e retorna prévia sem modificar o banco
+      responses:
+        "200":
+          description: Prévia validada
+
+  /backup/restore:
+    post:
+      tags: [Backup]
+      security:
+        - WebSessionCookie: []
+      summary: Restaura backup atomicamente, gera novo epoch e opcionalmente revoga dispositivos
+      responses:
+        "200":
+          description: Restauração concluída com novo epoch
+        "422":
+          description: Backup inválido ou confirmação ausente

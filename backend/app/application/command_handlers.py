@@ -1,0 +1,2386 @@
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.application.snapshot_mapper import (
+    load_consistent_snapshot,
+    parse_opt_cents,
+    parse_opt_time,
+    serialize_entity,
+)
+from app.domain.dates import YearMonth, format_date_br, format_year_month_short
+from app.domain.enums import (
+    AccountType,
+    CashFlowDirection,
+    CategoryType,
+    GoalState,
+    OccurrenceStatus,
+    RecurringFrequency,
+    RecurringPaymentMethod,
+    ReminderType,
+    TransactionType,
+)
+from app.domain.finance.account_balance_engine import AccountBalanceEngine
+from app.domain.finance.credit_card_engine import CreditCardEngine
+from app.domain.finance.loan_engine import LoanEngine
+from app.domain.finance.planning_engine import PlanningEngine
+from app.domain.money import MAX_CENTS, format_brl, is_within_monetary_bounds, parse_cents_string
+from app.infrastructure.db.models.finance import (
+    AccountRecord,
+    BudgetRecord,
+    CategoryRecord,
+    CreditAdjustmentRecord,
+    CreditCardRecord,
+    CreditInstallmentRecord,
+    CreditPurchaseRecord,
+    GoalRecord,
+    GoalReservationEventRecord,
+    InvoiceAllocationRecord,
+    InvoicePaymentRecord,
+    InvoiceRecord,
+    LoanAdjustmentRecord,
+    LoanInstallmentRecord,
+    LoanPaymentRecord,
+    LoanRecord,
+    RecurringOccurrenceRecord,
+    RecurringRuleRecord,
+    ReminderPreferenceRecord,
+    TransactionRecord,
+    TransferRecord,
+)
+
+
+class CommandValidationError(Exception):
+    """Business validation failure -> status='rejected' (no financial change)."""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details
+
+
+class CommandSemanticConflictError(Exception):
+    """Semantic state conflict -> status='conflict' (e.g., already confirmed occurrence)."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        entity_refs: list[tuple[str, str]] | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.entity_refs = entity_refs or []
+        self.details = details
+
+
+@dataclass
+class MutationCollector:
+    """Collects ordered canonical upserts and tombstones produced by a single command."""
+
+    items: list[tuple[str, str, bool, dict[str, Any] | None]] = field(default_factory=list)
+
+    def upsert(self, entity_type: str, rec: Any) -> None:
+        self.items.append((entity_type, rec.id, False, serialize_entity(entity_type, rec)))
+
+    def delete(self, entity_type: str, entity_id: str) -> None:
+        self.items.append((entity_type, entity_id, True, None))
+
+
+def _req_uuid(payload: dict[str, Any], key: str) -> str:
+    raw = payload.get(key)
+    if not isinstance(raw, str):
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve ser UUID.")
+    try:
+        return str(uuid.UUID(raw))
+    except ValueError as exc:
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' não é um UUID válido.") from exc
+
+
+def _opt_uuid(payload: dict[str, Any], key: str) -> str | None:
+    raw = payload.get(key)
+    if raw is None or raw == "":
+        return None
+    return _req_uuid(payload, key)
+
+
+def _req_str(payload: dict[str, Any], key: str, *, max_len: int = 255) -> str:
+    raw = payload.get(key)
+    if not isinstance(raw, str) or not raw.strip():
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' é obrigatório.")
+    clean = raw.strip()
+    if len(clean) > max_len:
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' excede {max_len} caracteres.")
+    return clean
+
+
+def _opt_str(payload: dict[str, Any], key: str, *, max_len: int = 2000) -> str | None:
+    raw = payload.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve ser texto.")
+    clean = raw.strip()
+    if not clean:
+        return None
+    if len(clean) > max_len:
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' excede {max_len} caracteres.")
+    return clean
+
+
+def _req_cents(payload: dict[str, Any], key: str, *, positive: bool = False) -> int:
+    try:
+        return parse_cents_string(payload.get(key), require_positive=positive)
+    except ValueError as exc:
+        raise CommandValidationError("VALIDATION_ERROR", f"{key}: {exc}") from exc
+
+
+def _opt_cents(payload: dict[str, Any], key: str, *, positive: bool = False) -> int | None:
+    try:
+        return parse_opt_cents(payload.get(key), require_positive=positive)
+    except ValueError as exc:
+        raise CommandValidationError("VALIDATION_ERROR", f"{key}: {exc}") from exc
+
+
+def _req_date(payload: dict[str, Any], key: str) -> date:
+    raw = payload.get(key)
+    if not isinstance(raw, str):
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve ser data ISO YYYY-MM-DD.")
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as exc:
+        raise CommandValidationError("VALIDATION_ERROR", f"Data inválida em '{key}'.") from exc
+
+
+def _opt_date(payload: dict[str, Any], key: str) -> date | None:
+    raw = payload.get(key)
+    if raw is None or raw == "":
+        return None
+    return _req_date(payload, key)
+
+
+def _req_ym(payload: dict[str, Any], key: str) -> YearMonth:
+    raw = payload.get(key)
+    if not isinstance(raw, str):
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve ser YYYY-MM.")
+    try:
+        return YearMonth.parse(raw)
+    except ValueError as exc:
+        raise CommandValidationError("VALIDATION_ERROR", str(exc)) from exc
+
+
+def _resolve_or_promote_category(
+    db: Session,
+    *,
+    category_id: str,
+    detail: str | None,
+    promote: bool,
+    promoted_category_id: str | None,
+    expected_type: CategoryType,
+    now: datetime,
+    collector: MutationCollector,
+) -> tuple[str, str | None]:
+    resolved_cat_id = category_id
+    resolved_detail = detail
+    if promote and resolved_detail:
+        existing_cats = db.scalars(select(CategoryRecord)).all()
+        match = next(
+            (
+                c
+                for c in existing_cats
+                if not c.archived
+                and c.type == expected_type.value
+                and c.name.strip().lower() == resolved_detail.lower()
+            ),
+            None,
+        )
+        if match is not None:
+            resolved_cat_id = match.id
+        else:
+            new_id = promoted_category_id or str(uuid.uuid4())
+            if db.get(CategoryRecord, new_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", "promotedCategoryId já existe.")
+            new_cat = CategoryRecord(
+                id=new_id,
+                type=expected_type.value,
+                name=resolved_detail,
+                color_hex=0xFF0D9488 if expected_type == CategoryType.INCOME else 0xFFEA580C,
+                icon_name="category",
+                archived=False,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(new_cat)
+            db.flush()
+            collector.upsert("category", new_cat)
+            resolved_cat_id = new_cat.id
+        resolved_detail = None
+
+    cat = db.get(CategoryRecord, resolved_cat_id)
+    if cat is None:
+        raise CommandValidationError("CATEGORY_NOT_FOUND", "Categoria não encontrada.")
+    if cat.type != expected_type.value:
+        raise CommandValidationError(
+            "CATEGORY_TYPE_MISMATCH",
+            "A categoria selecionada não corresponde ao tipo de lançamento.",
+        )
+    return resolved_cat_id, resolved_detail
+
+
+def _recompute_invoice_allocations(
+    db: Session,
+    *,
+    invoice_id: str,
+    now: datetime,
+    collector: MutationCollector,
+) -> None:
+    payments_recs = db.scalars(select(InvoicePaymentRecord).where(InvoicePaymentRecord.invoice_id == invoice_id)).all()
+    payment_ids = [p.id for p in payments_recs]
+    if payment_ids:
+        old_allocs = db.scalars(
+            select(InvoiceAllocationRecord).where(InvoiceAllocationRecord.payment_id.in_(payment_ids))
+        ).all()
+        for oa in old_allocs:
+            oid = oa.id
+            db.delete(oa)
+            collector.delete("invoice_allocation", oid)
+        db.flush()
+
+    if not payments_recs:
+        return
+
+    snap = load_consistent_snapshot(db)
+    new_allocs = CreditCardEngine.compute_deterministic_allocations(
+        invoice_id=invoice_id,
+        payments=[p for p in snap.invoice_payments if p.invoice_id == invoice_id],
+        installments=[i for i in snap.credit_installments if i.invoice_id == invoice_id],
+        purchases_by_id={p.id: p for p in snap.credit_purchases},
+        adjustments=[a for a in snap.credit_adjustments if a.invoice_id == invoice_id],
+        now=now,
+    )
+    for alloc in new_allocs:
+        rec = InvoiceAllocationRecord(
+            id=alloc.id,
+            payment_id=alloc.payment_id,
+            installment_id=alloc.installment_id,
+            amount_cents=alloc.amount_cents,
+            created_at=now,
+        )
+        db.add(rec)
+        db.flush()
+        collector.upsert("invoice_allocation", rec)
+
+
+def _create_installments_and_invoices(
+    db: Session,
+    *,
+    purchase_id: str,
+    card: CreditCardRecord,
+    total_cents: int,
+    installment_count: int,
+    first_cycle: YearMonth,
+    historical_paid_count: int,
+    installment_ids: list[str] | None,
+    invoice_candidates: dict[str, str],
+    now: datetime,
+    collector: MutationCollector,
+) -> None:
+    preview = CreditCardEngine.preview_installments(
+        total_cents=total_cents,
+        installment_count=installment_count,
+        first_cycle=first_cycle,
+        closing_day=card.closing_day,
+        due_day=card.due_day,
+        historical_paid_count=historical_paid_count,
+    )
+    if installment_ids is not None and len(installment_ids) != len(preview):
+        raise CommandValidationError(
+            "VALIDATION_ERROR",
+            "Quantidade de installmentIds deve coincidir com installmentCount.",
+        )
+
+    for idx, item in enumerate(preview):
+        cycle_str = str(item.cycle)
+        existing_inv = db.scalar(
+            select(InvoiceRecord).where(InvoiceRecord.card_id == card.id, InvoiceRecord.cycle == cycle_str)
+        )
+        if existing_inv is not None:
+            invoice_id = existing_inv.id
+        else:
+            cand_id = invoice_candidates.get(cycle_str) or str(uuid.uuid4())
+            if db.get(InvoiceRecord, cand_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", f"ID de fatura já existe: {cand_id}")
+            new_inv = InvoiceRecord(
+                id=cand_id,
+                card_id=card.id,
+                cycle=cycle_str,
+                closing_date=item.closing_date,
+                due_date=item.due_date,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(new_inv)
+            db.flush()
+            collector.upsert("invoice", new_inv)
+            invoice_id = new_inv.id
+
+        inst_id = installment_ids[idx] if installment_ids is not None else str(uuid.uuid4())
+        if db.get(CreditInstallmentRecord, inst_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", f"ID de parcela já existe: {inst_id}")
+        inst = CreditInstallmentRecord(
+            id=inst_id,
+            purchase_id=purchase_id,
+            invoice_id=invoice_id,
+            sequence=item.sequence,
+            amount_cents=item.amount_cents,
+            historical_paid_cents=item.amount_cents if item.is_historical_paid else 0,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(inst)
+        db.flush()
+        collector.upsert("credit_installment", inst)
+
+
+def dispatch_command(
+    db: Session,
+    *,
+    command: str,
+    payload: dict[str, Any],
+    today: date,
+    now: datetime,
+) -> MutationCollector:
+    collector = MutationCollector()
+
+    # ==================== ACCOUNTS ====================
+    if command == "account.create":
+        acc_id = _req_uuid(payload, "id")
+        if db.get(AccountRecord, acc_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "Conta já existe.")
+        name = _req_str(payload, "name", max_len=120)
+        acc_type = AccountType(payload["type"])
+        opening_balance = _req_cents(payload, "openingBalanceCents")
+        opening_date = _req_date(payload, "openingDate")
+        color_hex = int(payload["colorHex"])
+        icon_name = _req_str(payload, "iconName", max_len=64)
+        rec = AccountRecord(
+            id=acc_id,
+            name=name,
+            type=acc_type.value,
+            opening_balance_cents=opening_balance,
+            opening_date=opening_date,
+            color_hex=color_hex,
+            icon_name=icon_name,
+            archived=False,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(rec)
+        db.flush()
+        collector.upsert("account", rec)
+        return collector
+
+    if command == "account.update":
+        acc_id = _req_uuid(payload, "id")
+        rec = db.get(AccountRecord, acc_id)
+        if rec is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta não encontrada.")
+        name = _req_str(payload, "name", max_len=120)
+        acc_type = AccountType(payload["type"])
+        opening_balance = _req_cents(payload, "openingBalanceCents")
+        opening_date = _req_date(payload, "openingDate")
+        earliest_tx_date = db.scalar(
+            select(TransactionRecord.date)
+            .where(TransactionRecord.account_id == acc_id)
+            .order_by(TransactionRecord.date.asc())
+            .limit(1)
+        )
+        if earliest_tx_date is not None and opening_date > earliest_tx_date:
+            raise CommandValidationError(
+                "OPENING_DATE_AFTER_TRANSACTIONS",
+                f"Não é possível mover a data inicial para após o lançamento mais antigo ({format_date_br(earliest_tx_date)}).",
+            )
+        rec.name = name
+        rec.type = acc_type.value
+        rec.opening_balance_cents = opening_balance
+        rec.opening_date = opening_date
+        rec.color_hex = int(payload["colorHex"])
+        rec.icon_name = _req_str(payload, "iconName", max_len=64)
+        rec.updated_at = now
+        db.flush()
+        collector.upsert("account", rec)
+        return collector
+
+    if command == "account.archive":
+        acc_id = _req_uuid(payload, "id")
+        rec = db.get(AccountRecord, acc_id)
+        if rec is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta não encontrada.")
+        snap = load_consistent_snapshot(db)
+        acc_dom = next(a for a in snap.accounts if a.id == acc_id)
+        balance = AccountBalanceEngine.compute_account_balance(acc_dom, snap, today)
+        if balance != 0:
+            raise CommandValidationError(
+                "ACCOUNT_NON_ZERO_BALANCE",
+                f"Para arquivar esta conta, transfira ou ajuste o saldo atual ({format_brl(balance)}) até zerar.",
+            )
+        reserved = AccountBalanceEngine.compute_reserved_for_account(acc_id, snap, today)
+        if reserved != 0:
+            raise CommandValidationError(
+                "ACCOUNT_HAS_RESERVATIONS",
+                "Libere ou realoque as reservas em metas vinculadas a esta conta antes de arquivá-la.",
+            )
+        active_cards = [c for c in snap.credit_cards if c.account_id == acc_id and not c.archived]
+        if active_cards:
+            raise CommandValidationError(
+                "ACCOUNT_HAS_ACTIVE_CARDS",
+                "Arquive ou vincule a outra conta os cartões ativos antes de arquivar.",
+            )
+        active_rules = [r for r in snap.recurring_rules if r.account_id == acc_id and r.active]
+        if active_rules:
+            raise CommandValidationError(
+                "ACCOUNT_HAS_ACTIVE_RULES",
+                "Pause ou reassocie as recorrências ativas vinculadas a esta conta antes de arquivar.",
+            )
+        rec.archived = True
+        rec.updated_at = now
+        db.flush()
+        collector.upsert("account", rec)
+        return collector
+
+    if command == "account.unarchive":
+        acc_id = _req_uuid(payload, "id")
+        rec = db.get(AccountRecord, acc_id)
+        if rec is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta não encontrada.")
+        rec.archived = False
+        rec.updated_at = now
+        db.flush()
+        collector.upsert("account", rec)
+        return collector
+
+    if command == "account.reconcile":
+        acc_id = _req_uuid(payload, "accountId")
+        tx_id = _req_uuid(payload, "adjustmentTransactionId")
+        informed_cents = _req_cents(payload, "informedBalanceCents")
+        rec_date = _req_date(payload, "date")
+        justification = _req_str(payload, "justification", max_len=500)
+        if rec_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da conciliação não pode ser futura.")
+        snap = load_consistent_snapshot(db)
+        acc_dom = next((a for a in snap.accounts if a.id == acc_id), None)
+        if acc_dom is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta não encontrada.")
+        if rec_date < acc_dom.opening_date:
+            raise CommandValidationError(
+                "BEFORE_OPENING_DATE",
+                f"A data do ajuste não pode ser anterior à data do saldo inicial ({format_date_br(acc_dom.opening_date)}).",
+            )
+        calculated = AccountBalanceEngine.compute_account_balance(acc_dom, snap, rec_date)
+        diff = informed_cents - calculated
+        if diff == 0:
+            return collector
+        abs_diff = abs(diff)
+        if not is_within_monetary_bounds(abs_diff):
+            raise CommandValidationError("MONEY_OUT_OF_BOUNDS", "Diferença de conciliação excede MAX_CENTS.")
+        if db.get(TransactionRecord, tx_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "adjustmentTransactionId já existe.")
+        tx = TransactionRecord(
+            id=tx_id,
+            type=TransactionType.BALANCE_ADJUSTMENT.value,
+            direction=CashFlowDirection.IN.value if diff > 0 else CashFlowDirection.OUT.value,
+            description="Ajuste de conciliação",
+            amount_cents=abs_diff,
+            category_id=None,
+            detail=None,
+            date=rec_date,
+            time=None,
+            note=justification,
+            account_id=acc_id,
+            source_type="RECONCILIATION",
+            source_id=None,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(tx)
+        db.flush()
+        collector.upsert("transaction", tx)
+        return collector
+
+    # ==================== CATEGORIES ====================
+    if command == "category.create":
+        cat_id = _req_uuid(payload, "id")
+        if db.get(CategoryRecord, cat_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "Categoria já existe.")
+        cat_type = CategoryType(payload["type"])
+        name = _req_str(payload, "name", max_len=120)
+        dup = next(
+            (
+                c
+                for c in db.scalars(select(CategoryRecord)).all()
+                if not c.archived and c.type == cat_type.value and c.name.strip().lower() == name.lower()
+            ),
+            None,
+        )
+        if dup is not None:
+            raise CommandSemanticConflictError(
+                "DUPLICATE_ACTIVE_CATEGORY",
+                "Já existe uma categoria ativa com este nome.",
+                entity_refs=[("category", dup.id)],
+            )
+        rec = CategoryRecord(
+            id=cat_id,
+            type=cat_type.value,
+            name=name,
+            color_hex=int(payload["colorHex"]),
+            icon_name=_req_str(payload, "iconName", max_len=64),
+            archived=False,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(rec)
+        db.flush()
+        collector.upsert("category", rec)
+        return collector
+
+    if command == "category.update":
+        cat_id = _req_uuid(payload, "id")
+        rec = db.get(CategoryRecord, cat_id)
+        if rec is None:
+            raise CommandValidationError("CATEGORY_NOT_FOUND", "Categoria não encontrada.")
+        name = _req_str(payload, "name", max_len=120)
+        dup = next(
+            (
+                c
+                for c in db.scalars(select(CategoryRecord)).all()
+                if c.id != cat_id and not c.archived and c.type == rec.type and c.name.strip().lower() == name.lower()
+            ),
+            None,
+        )
+        if dup is not None:
+            raise CommandSemanticConflictError(
+                "DUPLICATE_ACTIVE_CATEGORY",
+                "Já existe outra categoria ativa com este nome.",
+                entity_refs=[("category", dup.id)],
+            )
+        rec.name = name
+        rec.color_hex = int(payload["colorHex"])
+        rec.icon_name = _req_str(payload, "iconName", max_len=64)
+        rec.updated_at = now
+        db.flush()
+        collector.upsert("category", rec)
+        return collector
+
+    if command == "category.archive":
+        cat_id = _req_uuid(payload, "id")
+        rec = db.get(CategoryRecord, cat_id)
+        if rec is None:
+            raise CommandValidationError("CATEGORY_NOT_FOUND", "Categoria não encontrada.")
+        rec.archived = True
+        rec.updated_at = now
+        db.flush()
+        collector.upsert("category", rec)
+        return collector
+
+    if command == "category.unarchive":
+        cat_id = _req_uuid(payload, "id")
+        rec = db.get(CategoryRecord, cat_id)
+        if rec is None:
+            raise CommandValidationError("CATEGORY_NOT_FOUND", "Categoria não encontrada.")
+        dup = next(
+            (
+                c
+                for c in db.scalars(select(CategoryRecord)).all()
+                if c.id != cat_id
+                and not c.archived
+                and c.type == rec.type
+                and c.name.strip().lower() == rec.name.strip().lower()
+            ),
+            None,
+        )
+        if dup is not None:
+            raise CommandSemanticConflictError(
+                "DUPLICATE_ACTIVE_CATEGORY",
+                f"Já existe uma categoria ativa com o nome '{rec.name}'.",
+                entity_refs=[("category", dup.id)],
+            )
+        rec.archived = False
+        rec.updated_at = now
+        db.flush()
+        collector.upsert("category", rec)
+        return collector
+
+    if command == "category.delete":
+        cat_id = _req_uuid(payload, "id")
+        rec = db.get(CategoryRecord, cat_id)
+        if rec is None:
+            raise CommandValidationError("CATEGORY_NOT_FOUND", "Categoria não encontrada.")
+        in_use = (
+            db.scalar(select(TransactionRecord.id).where(TransactionRecord.category_id == cat_id).limit(1)) is not None
+            or db.scalar(select(CreditPurchaseRecord.id).where(CreditPurchaseRecord.category_id == cat_id).limit(1)) is not None
+            or db.scalar(select(RecurringRuleRecord.id).where(RecurringRuleRecord.category_id == cat_id).limit(1)) is not None
+            or db.scalar(select(BudgetRecord.id).where(BudgetRecord.category_id == cat_id).limit(1)) is not None
+        )
+        if in_use:
+            raise CommandValidationError(
+                "CATEGORY_IN_USE",
+                "Categoria referenciada por registros. Use arquivamento ou reassociação explícita.",
+            )
+        db.delete(rec)
+        db.flush()
+        collector.delete("category", cat_id)
+        return collector
+
+    if command == "category.reassignAndDelete":
+        cat_id = _req_uuid(payload, "id")
+        target_id = _req_uuid(payload, "reassignToCategoryId")
+        if cat_id == target_id:
+            raise CommandValidationError("VALIDATION_ERROR", "Selecione outra categoria para reassociação.")
+        current = db.get(CategoryRecord, cat_id)
+        target = db.get(CategoryRecord, target_id)
+        if current is None or target is None:
+            raise CommandValidationError("CATEGORY_NOT_FOUND", "Categoria não encontrada.")
+        if target.type != current.type or target.archived:
+            raise CommandValidationError(
+                "INVALID_TARGET_CATEGORY",
+                "A categoria de destino deve ser ativa e do mesmo tipo.",
+            )
+
+        for tx in db.scalars(select(TransactionRecord).where(TransactionRecord.category_id == cat_id)).all():
+            tx.category_id = target_id
+            tx.updated_at = now
+            db.flush()
+            collector.upsert("transaction", tx)
+
+        for cp in db.scalars(select(CreditPurchaseRecord).where(CreditPurchaseRecord.category_id == cat_id)).all():
+            cp.category_id = target_id
+            cp.updated_at = now
+            db.flush()
+            collector.upsert("credit_purchase", cp)
+
+        for rr in db.scalars(select(RecurringRuleRecord).where(RecurringRuleRecord.category_id == cat_id)).all():
+            rr.category_id = target_id
+            rr.updated_at = now
+            db.flush()
+            collector.upsert("recurring_rule", rr)
+
+        target_months = {
+            b.year_month for b in db.scalars(select(BudgetRecord).where(BudgetRecord.category_id == target_id)).all()
+        }
+        for b in db.scalars(select(BudgetRecord).where(BudgetRecord.category_id == cat_id)).all():
+            if b.year_month in target_months:
+                bid = b.id
+                db.delete(b)
+                db.flush()
+                collector.delete("budget", bid)
+            else:
+                b.category_id = target_id
+                b.updated_at = now
+                db.flush()
+                collector.upsert("budget", b)
+
+        db.delete(current)
+        db.flush()
+        collector.delete("category", cat_id)
+        return collector
+
+    # ==================== DIRECT TRANSACTIONS ====================
+    if command in ("directTransaction.create", "directTransaction.update"):
+        tx_id = _req_uuid(payload, "id")
+        tx_type = TransactionType(payload["type"])
+        if tx_type not in (TransactionType.RECEIPT, TransactionType.DIRECT_EXPENSE):
+            raise CommandValidationError("INVALID_TRANSACTION_TYPE", "Tipo de movimentação direta inválido.")
+        desc = _req_str(payload, "description")
+        amount = _req_cents(payload, "amountCents", positive=True)
+        tx_date = _req_date(payload, "date")
+        if tx_date > today:
+            raise CommandValidationError(
+                "FUTURE_DATE_NOT_ALLOWED",
+                "Não é permitido registrar movimentação realizada em data futura. Use Recorrências ou Compromissos.",
+            )
+        acc_id = _req_uuid(payload, "accountId")
+        acc = db.get(AccountRecord, acc_id)
+        if acc is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta não encontrada.")
+        if acc.archived:
+            raise CommandValidationError("ACCOUNT_ARCHIVED", "Não é possível registrar em uma conta arquivada.")
+        if tx_date < acc.opening_date:
+            raise CommandValidationError(
+                "BEFORE_OPENING_DATE",
+                f"Data anterior ao saldo inicial da conta ({format_date_br(acc.opening_date)}).",
+            )
+        expected_cat_type = CategoryType.INCOME if tx_type == TransactionType.RECEIPT else CategoryType.EXPENSE
+        resolved_cat_id, resolved_detail = _resolve_or_promote_category(
+            db,
+            category_id=_req_uuid(payload, "categoryId"),
+            detail=_opt_str(payload, "detail", max_len=255),
+            promote=bool(payload.get("promoteDetailToCategory", False)),
+            promoted_category_id=_opt_uuid(payload, "promotedCategoryId"),
+            expected_type=expected_cat_type,
+            now=now,
+            collector=collector,
+        )
+        direction = CashFlowDirection.IN.value if tx_type == TransactionType.RECEIPT else CashFlowDirection.OUT.value
+        tx_time = parse_opt_time(payload.get("time"))
+        note = _opt_str(payload, "note")
+
+        if command == "directTransaction.create":
+            if db.get(TransactionRecord, tx_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", "Movimentação já existe.")
+            rec = TransactionRecord(
+                id=tx_id,
+                type=tx_type.value,
+                direction=direction,
+                description=desc,
+                amount_cents=amount,
+                category_id=resolved_cat_id,
+                detail=resolved_detail,
+                date=tx_date,
+                time=tx_time,
+                note=note,
+                account_id=acc_id,
+                source_type=None,
+                source_id=None,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(rec)
+            db.flush()
+            collector.upsert("transaction", rec)
+        else:
+            rec = db.get(TransactionRecord, tx_id)
+            if rec is None:
+                raise CommandValidationError("TRANSACTION_NOT_FOUND", "Movimentação não encontrada.")
+            if rec.source_type not in (None, "RECURRING"):
+                raise CommandValidationError(
+                    "MANAGED_BY_SOURCE",
+                    f"Esta movimentação é controlada por outra entidade ({rec.source_type}). Edite pela origem.",
+                )
+            rec.type = tx_type.value
+            rec.direction = direction
+            rec.description = desc
+            rec.amount_cents = amount
+            rec.category_id = resolved_cat_id
+            rec.detail = resolved_detail
+            rec.date = tx_date
+            rec.time = tx_time
+            rec.note = note
+            rec.account_id = acc_id
+            rec.updated_at = now
+            db.flush()
+            collector.upsert("transaction", rec)
+        return collector
+
+    if command == "directTransaction.delete":
+        tx_id = _req_uuid(payload, "id")
+        rec = db.get(TransactionRecord, tx_id)
+        if rec is None:
+            raise CommandValidationError("TRANSACTION_NOT_FOUND", "Movimentação não encontrada.")
+        if rec.type not in (
+            TransactionType.RECEIPT.value,
+            TransactionType.DIRECT_EXPENSE.value,
+            TransactionType.BALANCE_ADJUSTMENT.value,
+        ):
+            raise CommandValidationError(
+                "MANAGED_BY_SOURCE",
+                "Exclua transferências, pagamentos de fatura ou empréstimos pela tela de origem.",
+            )
+        linked_occs = db.scalars(
+            select(RecurringOccurrenceRecord).where(
+                RecurringOccurrenceRecord.realized_source_type == "TRANSACTION",
+                RecurringOccurrenceRecord.realized_source_id == tx_id,
+            )
+        ).all()
+        for occ in linked_occs:
+            occ.status = OccurrenceStatus.PLANNED.value
+            occ.realized_source_type = None
+            occ.realized_source_id = None
+            occ.updated_at = now
+            db.flush()
+            collector.upsert("recurring_occurrence", occ)
+        db.delete(rec)
+        db.flush()
+        collector.delete("transaction", tx_id)
+        return collector
+
+    # ==================== TRANSFERS ====================
+    if command in ("transfer.create", "transfer.update"):
+        tr_id = _req_uuid(payload, "id")
+        from_id = _req_uuid(payload, "fromAccountId")
+        to_id = _req_uuid(payload, "toAccountId")
+        if from_id == to_id:
+            raise CommandValidationError("SAME_ACCOUNT", "Conta de origem e destino devem ser diferentes.")
+        amount = _req_cents(payload, "amountCents", positive=True)
+        tr_date = _req_date(payload, "date")
+        if tr_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da transferência não pode ser futura.")
+        from_acc = db.get(AccountRecord, from_id)
+        to_acc = db.get(AccountRecord, to_id)
+        if from_acc is None or to_acc is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta de origem ou destino não encontrada.")
+        if from_acc.archived or to_acc.archived:
+            raise CommandValidationError("ACCOUNT_ARCHIVED", "Contas arquivadas não aceitam transferências.")
+        if tr_date < from_acc.opening_date or tr_date < to_acc.opening_date:
+            raise CommandValidationError(
+                "BEFORE_OPENING_DATE",
+                "A data da transferência não pode ser anterior ao saldo inicial das contas.",
+            )
+        tr_time = parse_opt_time(payload.get("time"))
+        note = _opt_str(payload, "note")
+        reallocate = bool(payload.get("reallocateReservationsIfNeeded", False))
+        explicit_reallocs: dict[str, tuple[str, str]] = {}
+        for item in payload.get("reservationReallocations") or []:
+            explicit_reallocs[item["goalId"]] = (item["outEventId"], item["inEventId"])
+
+        if command == "transfer.create":
+            out_tx_id = _req_uuid(payload, "outTransactionId")
+            in_tx_id = _req_uuid(payload, "inTransactionId")
+            if out_tx_id == in_tx_id:
+                raise CommandValidationError("VALIDATION_ERROR", "outTransactionId e inTransactionId devem ser distintos.")
+            if db.get(TransferRecord, tr_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", "Transferência já existe.")
+            pre_snap = load_consistent_snapshot(db)
+            collision = PlanningEngine.check_transfer_reservation_collision(pre_snap, from_id, amount, today)
+
+            out_tx = TransactionRecord(
+                id=out_tx_id,
+                type=TransactionType.TRANSFER_OUT.value,
+                direction=CashFlowDirection.OUT.value,
+                description=f"Transferência para {to_acc.name}",
+                amount_cents=amount,
+                category_id=None,
+                detail=None,
+                date=tr_date,
+                time=tr_time,
+                note=note,
+                account_id=from_id,
+                source_type="TRANSFER",
+                source_id=tr_id,
+                created_at=now,
+                updated_at=now,
+            )
+            in_tx = TransactionRecord(
+                id=in_tx_id,
+                type=TransactionType.TRANSFER_IN.value,
+                direction=CashFlowDirection.IN.value,
+                description=f"Transferência de {from_acc.name}",
+                amount_cents=amount,
+                category_id=None,
+                detail=None,
+                date=tr_date,
+                time=tr_time,
+                note=note,
+                account_id=to_id,
+                source_type="TRANSFER",
+                source_id=tr_id,
+                created_at=now,
+                updated_at=now,
+            )
+            tr = TransferRecord(
+                id=tr_id,
+                from_account_id=from_id,
+                to_account_id=to_id,
+                amount_cents=amount,
+                date=tr_date,
+                time=tr_time,
+                note=note,
+                out_transaction_id=out_tx_id,
+                in_transaction_id=in_tx_id,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(out_tx)
+            db.add(in_tx)
+            db.flush()
+            db.add(tr)
+            db.flush()
+            collector.upsert("transaction", out_tx)
+            collector.upsert("transaction", in_tx)
+            collector.upsert("transfer", tr)
+
+            if collision is not None and reallocate:
+                to_move = collision.shortage_in_free_balance_cents
+                for goal, reserved_in_from in collision.affected_goal_allocations:
+                    if to_move <= 0:
+                        break
+                    move_amt = min(to_move, reserved_in_from)
+                    out_ev_id, in_ev_id = explicit_reallocs.get(goal.id, (str(uuid.uuid4()), str(uuid.uuid4())))
+                    ev_out = GoalReservationEventRecord(
+                        id=out_ev_id,
+                        goal_id=goal.id,
+                        account_id=from_id,
+                        signed_amount_cents=-move_amt,
+                        date=tr_date,
+                        note=f"Realocação por transferência para {to_acc.name}",
+                        linked_transfer_id=tr_id,
+                        created_at=now,
+                    )
+                    ev_in = GoalReservationEventRecord(
+                        id=in_ev_id,
+                        goal_id=goal.id,
+                        account_id=to_id,
+                        signed_amount_cents=move_amt,
+                        date=tr_date,
+                        note=f"Realocação por transferência de {from_acc.name}",
+                        linked_transfer_id=tr_id,
+                        created_at=now,
+                    )
+                    db.add_all([ev_out, ev_in])
+                    db.flush()
+                    collector.upsert("goal_reservation_event", ev_out)
+                    collector.upsert("goal_reservation_event", ev_in)
+                    to_move -= move_amt
+        else:
+            prev = db.get(TransferRecord, tr_id)
+            if prev is None:
+                raise CommandValidationError("TRANSFER_NOT_FOUND", "Transferência não encontrada.")
+            out_tx = db.get(TransactionRecord, prev.out_transaction_id)
+            in_tx = db.get(TransactionRecord, prev.in_transaction_id)
+            if out_tx is None or in_tx is None:
+                raise CommandValidationError("TRANSFER_CORRUPT", "Lançamentos vinculados ausentes.")
+            for old_ev in db.scalars(
+                select(GoalReservationEventRecord).where(GoalReservationEventRecord.linked_transfer_id == tr_id)
+            ).all():
+                old_id = old_ev.id
+                db.delete(old_ev)
+                collector.delete("goal_reservation_event", old_id)
+            db.flush()
+
+            out_tx.description = f"Transferência para {to_acc.name}"
+            out_tx.amount_cents = amount
+            out_tx.date = tr_date
+            out_tx.time = tr_time
+            out_tx.note = note
+            out_tx.account_id = from_id
+            out_tx.updated_at = now
+
+            in_tx.description = f"Transferência de {from_acc.name}"
+            in_tx.amount_cents = amount
+            in_tx.date = tr_date
+            in_tx.time = tr_time
+            in_tx.note = note
+            in_tx.account_id = to_id
+            in_tx.updated_at = now
+
+            prev.from_account_id = from_id
+            prev.to_account_id = to_id
+            prev.amount_cents = amount
+            prev.date = tr_date
+            prev.time = tr_time
+            prev.note = note
+            prev.updated_at = now
+            db.flush()
+            collector.upsert("transaction", out_tx)
+            collector.upsert("transaction", in_tx)
+            collector.upsert("transfer", prev)
+
+            if reallocate:
+                post_snap = load_consistent_snapshot(db)
+                from_sum = next(
+                    (
+                        s
+                        for s in AccountBalanceEngine.compute_consolidated(post_snap, today).account_summaries
+                        if s.account.id == from_id
+                    ),
+                    None,
+                )
+                if from_sum is not None and from_sum.has_negative_free_balance_warning:
+                    shortage = -from_sum.free_balance_cents
+                    goals_by_id = {g.id: g for g in post_snap.goals}
+                    by_goal: dict[str, int] = {}
+                    for ev in post_snap.goal_reservation_events:
+                        if ev.account_id == from_id and ev.date <= today:
+                            by_goal[ev.goal_id] = by_goal.get(ev.goal_id, 0) + ev.signed_amount_cents
+                    affected = sorted(
+                        ((goals_by_id[gid], net) for gid, net in by_goal.items() if net > 0 and gid in goals_by_id),
+                        key=lambda p: -p[1],
+                    )
+                    to_move = shortage
+                    for goal, reserved_in_from in affected:
+                        if to_move <= 0:
+                            break
+                        move_amt = min(to_move, reserved_in_from)
+                        out_ev_id, in_ev_id = explicit_reallocs.get(goal.id, (str(uuid.uuid4()), str(uuid.uuid4())))
+                        ev_out = GoalReservationEventRecord(
+                            id=out_ev_id,
+                            goal_id=goal.id,
+                            account_id=from_id,
+                            signed_amount_cents=-move_amt,
+                            date=tr_date,
+                            note=f"Realocação por transferência para {to_acc.name}",
+                            linked_transfer_id=tr_id,
+                            created_at=now,
+                        )
+                        ev_in = GoalReservationEventRecord(
+                            id=in_ev_id,
+                            goal_id=goal.id,
+                            account_id=to_id,
+                            signed_amount_cents=move_amt,
+                            date=tr_date,
+                            note=f"Realocação por transferência de {from_acc.name}",
+                            linked_transfer_id=tr_id,
+                            created_at=now,
+                        )
+                        db.add_all([ev_out, ev_in])
+                        db.flush()
+                        collector.upsert("goal_reservation_event", ev_out)
+                        collector.upsert("goal_reservation_event", ev_in)
+                        to_move -= move_amt
+        return collector
+
+    if command == "transfer.delete":
+        tr_id = _req_uuid(payload, "id")
+        tr = db.get(TransferRecord, tr_id)
+        if tr is None:
+            raise CommandValidationError("TRANSFER_NOT_FOUND", "Transferência não encontrada.")
+        out_id = tr.out_transaction_id
+        in_id = tr.in_transaction_id
+        for ev in db.scalars(
+            select(GoalReservationEventRecord).where(GoalReservationEventRecord.linked_transfer_id == tr_id)
+        ).all():
+            ev_id = ev.id
+            db.delete(ev)
+            collector.delete("goal_reservation_event", ev_id)
+        db.flush()
+        db.delete(tr)
+        db.flush()
+        collector.delete("transfer", tr_id)
+        for tx_id in (out_id, in_id):
+            tx = db.get(TransactionRecord, tx_id)
+            if tx is not None:
+                db.delete(tx)
+                collector.delete("transaction", tx_id)
+        db.flush()
+        return collector
+
+    # ==================== CREDIT CARDS ====================
+    if command in ("creditCard.create", "creditCard.update"):
+        card_id = _req_uuid(payload, "id")
+        acc_id = _req_uuid(payload, "accountId")
+        name = _req_str(payload, "name", max_len=120)
+        closing_day = int(payload["closingDay"])
+        due_day = int(payload["dueDay"])
+        if not (1 <= closing_day <= 31 and 1 <= due_day <= 31):
+            raise CommandValidationError("INVALID_CYCLE_DAYS", "Dias de fechamento e vencimento devem estar entre 1 e 31.")
+        limit_cents = _opt_cents(payload, "limitCents", positive=True)
+        color_hex = int(payload["colorHex"])
+        acc = db.get(AccountRecord, acc_id)
+        if acc is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta bancária vinculada não encontrada.")
+        if acc.type != AccountType.BANK.value:
+            raise CommandValidationError("INVALID_ACCOUNT_TYPE", "Cartão de crédito deve estar vinculado a uma conta bancária.")
+
+        if command == "creditCard.create":
+            if db.get(CreditCardRecord, card_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", "Cartão já existe.")
+            rec = CreditCardRecord(
+                id=card_id,
+                account_id=acc_id,
+                name=name,
+                limit_cents=limit_cents,
+                closing_day=closing_day,
+                due_day=due_day,
+                color_hex=color_hex,
+                archived=False,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(rec)
+            db.flush()
+            collector.upsert("credit_card", rec)
+        else:
+            rec = db.get(CreditCardRecord, card_id)
+            if rec is None:
+                raise CommandValidationError("CARD_NOT_FOUND", "Cartão não encontrado.")
+            rec.account_id = acc_id
+            rec.name = name
+            rec.limit_cents = limit_cents
+            rec.closing_day = closing_day
+            rec.due_day = due_day
+            rec.color_hex = color_hex
+            rec.updated_at = now
+            db.flush()
+            collector.upsert("credit_card", rec)
+            if bool(payload.get("updateFutureUnpaidInvoices", False)):
+                invoices = db.scalars(
+                    select(InvoiceRecord).where(
+                        InvoiceRecord.card_id == card_id,
+                        InvoiceRecord.closing_date > today,
+                        InvoiceRecord.due_date > today,
+                    )
+                ).all()
+                for inv in invoices:
+                    has_pay = (
+                        db.scalar(select(InvoicePaymentRecord.id).where(InvoicePaymentRecord.invoice_id == inv.id).limit(1))
+                        is not None
+                    )
+                    has_hist = (
+                        db.scalar(
+                            select(CreditInstallmentRecord.id)
+                            .where(
+                                CreditInstallmentRecord.invoice_id == inv.id,
+                                CreditInstallmentRecord.historical_paid_cents > 0,
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
+                    if not has_pay and not has_hist:
+                        win = CreditCardEngine.compute_cycle_window(YearMonth.parse(inv.cycle), closing_day, due_day)
+                        inv.closing_date = win.closing_date
+                        inv.due_date = win.due_date
+                        inv.updated_at = now
+                        db.flush()
+                        collector.upsert("invoice", inv)
+        return collector
+
+    if command == "creditCard.setArchived":
+        card_id = _req_uuid(payload, "id")
+        rec = db.get(CreditCardRecord, card_id)
+        if rec is None:
+            raise CommandValidationError("CARD_NOT_FOUND", "Cartão não encontrado.")
+        rec.archived = bool(payload["archived"])
+        rec.updated_at = now
+        db.flush()
+        collector.upsert("credit_card", rec)
+        return collector
+
+    # ==================== CREDIT PURCHASES, INVOICES, PAYMENTS, ADJUSTMENTS ====================
+    if command in ("creditPurchase.create", "creditPurchase.update"):
+        purchase_id = _req_uuid(payload, "id")
+        card_id = _req_uuid(payload, "cardId")
+        desc = _req_str(payload, "description")
+        total_cents = _req_cents(payload, "totalCents", positive=True)
+        p_date = _req_date(payload, "date")
+        if p_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da compra não pode ser futura.")
+        inst_count = int(payload["installmentCount"])
+        if not (1 <= inst_count <= 120):
+            raise CommandValidationError("INVALID_INSTALLMENT_COUNT", "Quantidade de parcelas deve ser entre 1 e 120.")
+        hist_paid = int(payload.get("historicalPaidCount", 0))
+        if not (0 <= hist_paid <= inst_count):
+            raise CommandValidationError("INVALID_HISTORICAL_PAID", "Parcelas já pagas inválidas.")
+        first_cycle = _req_ym(payload, "firstCycle")
+        card = db.get(CreditCardRecord, card_id)
+        if card is None:
+            raise CommandValidationError("CARD_NOT_FOUND", "Cartão não encontrado.")
+        if card.archived and command == "creditPurchase.create":
+            raise CommandValidationError("CARD_ARCHIVED", "Não é possível registrar compras em cartão arquivado.")
+
+        resolved_cat_id, resolved_detail = _resolve_or_promote_category(
+            db,
+            category_id=_req_uuid(payload, "categoryId"),
+            detail=_opt_str(payload, "detail", max_len=255),
+            promote=bool(payload.get("promoteDetailToCategory", False)),
+            promoted_category_id=_opt_uuid(payload, "promotedCategoryId"),
+            expected_type=CategoryType.EXPENSE,
+            now=now,
+            collector=collector,
+        )
+        p_time = parse_opt_time(payload.get("time"))
+        note = _opt_str(payload, "note")
+        inst_ids = payload.get("installmentIds")
+        if inst_ids is not None:
+            inst_ids = [str(uuid.UUID(i)) for i in inst_ids]
+        inv_cands = {item["cycle"]: str(uuid.UUID(item["id"])) for item in (payload.get("invoiceCandidates") or [])}
+
+        if command == "creditPurchase.create":
+            if db.get(CreditPurchaseRecord, purchase_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", "Compra já existe.")
+            rec = CreditPurchaseRecord(
+                id=purchase_id,
+                card_id=card_id,
+                category_id=resolved_cat_id,
+                description=desc,
+                detail=resolved_detail,
+                total_cents=total_cents,
+                date=p_date,
+                time=p_time,
+                installment_count=inst_count,
+                first_cycle=str(first_cycle),
+                historical_paid_count=hist_paid,
+                note=note,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(rec)
+            db.flush()
+            collector.upsert("credit_purchase", rec)
+            _create_installments_and_invoices(
+                db,
+                purchase_id=purchase_id,
+                card=card,
+                total_cents=total_cents,
+                installment_count=inst_count,
+                first_cycle=first_cycle,
+                historical_paid_count=hist_paid,
+                installment_ids=inst_ids,
+                invoice_candidates=inv_cands,
+                now=now,
+                collector=collector,
+            )
+        else:
+            prev = db.get(CreditPurchaseRecord, purchase_id)
+            if prev is None:
+                raise CommandValidationError("PURCHASE_NOT_FOUND", "Compra não encontrada.")
+            prev_insts = db.scalars(
+                select(CreditInstallmentRecord).where(CreditInstallmentRecord.purchase_id == purchase_id)
+            ).all()
+            prev_inst_ids = [i.id for i in prev_insts]
+            has_payments = (
+                bool(prev_inst_ids)
+                and db.scalar(
+                    select(InvoiceAllocationRecord.id)
+                    .where(InvoiceAllocationRecord.installment_id.in_(prev_inst_ids))
+                    .limit(1)
+                )
+                is not None
+            )
+            structural = (
+                prev.card_id != card_id
+                or prev.total_cents != total_cents
+                or prev.installment_count != inst_count
+                or prev.first_cycle != str(first_cycle)
+                or prev.historical_paid_count != hist_paid
+            )
+            if has_payments and structural:
+                raise CommandValidationError(
+                    "PURCHASE_HAS_PAYMENTS",
+                    "Esta compra possui pagamentos de fatura vinculados. Estorne ou ajuste os pagamentos antes de alterar valores ou parcelas.",
+                )
+            prev.card_id = card_id
+            prev.category_id = resolved_cat_id
+            prev.description = desc
+            prev.detail = resolved_detail
+            prev.total_cents = total_cents
+            prev.date = p_date
+            prev.time = p_time
+            prev.installment_count = inst_count
+            prev.first_cycle = str(first_cycle)
+            prev.historical_paid_count = hist_paid
+            prev.note = note
+            prev.updated_at = now
+            db.flush()
+            collector.upsert("credit_purchase", prev)
+            if structural:
+                for pi in prev_insts:
+                    pid = pi.id
+                    db.delete(pi)
+                    collector.delete("credit_installment", pid)
+                db.flush()
+                _create_installments_and_invoices(
+                    db,
+                    purchase_id=purchase_id,
+                    card=card,
+                    total_cents=total_cents,
+                    installment_count=inst_count,
+                    first_cycle=first_cycle,
+                    historical_paid_count=hist_paid,
+                    installment_ids=inst_ids,
+                    invoice_candidates=inv_cands,
+                    now=now,
+                    collector=collector,
+                )
+        return collector
+
+    if command == "creditPurchase.delete":
+        purchase_id = _req_uuid(payload, "id")
+        purchase = db.get(CreditPurchaseRecord, purchase_id)
+        if purchase is None:
+            raise CommandValidationError("PURCHASE_NOT_FOUND", "Compra não encontrada.")
+        insts = db.scalars(
+            select(CreditInstallmentRecord).where(CreditInstallmentRecord.purchase_id == purchase_id)
+        ).all()
+        inst_ids = [i.id for i in insts]
+        if inst_ids and db.scalar(
+            select(InvoiceAllocationRecord.id).where(InvoiceAllocationRecord.installment_id.in_(inst_ids)).limit(1)
+        ) is not None:
+            raise CommandValidationError(
+                "PURCHASE_HAS_PAYMENTS",
+                "Não é possível excluir compra com pagamentos de fatura registrados. Estorne os pagamentos primeiro.",
+            )
+        for occ in db.scalars(
+            select(RecurringOccurrenceRecord).where(
+                RecurringOccurrenceRecord.realized_source_type == "CREDIT_PURCHASE",
+                RecurringOccurrenceRecord.realized_source_id == purchase_id,
+            )
+        ).all():
+            occ.status = OccurrenceStatus.PLANNED.value
+            occ.realized_source_type = None
+            occ.realized_source_id = None
+            occ.updated_at = now
+            db.flush()
+            collector.upsert("recurring_occurrence", occ)
+        for adj in db.scalars(
+            select(CreditAdjustmentRecord).where(CreditAdjustmentRecord.purchase_id == purchase_id)
+        ).all():
+            aid = adj.id
+            db.delete(adj)
+            collector.delete("credit_adjustment", aid)
+        db.flush()
+        for inst in insts:
+            iid = inst.id
+            db.delete(inst)
+            collector.delete("credit_installment", iid)
+        db.flush()
+        db.delete(purchase)
+        db.flush()
+        collector.delete("credit_purchase", purchase_id)
+        return collector
+
+    if command == "invoice.pay":
+        payment_id = _req_uuid(payload, "paymentId")
+        cash_tx_id = _req_uuid(payload, "cashTransactionId")
+        invoice_id = _req_uuid(payload, "invoiceId")
+        acc_id = _req_uuid(payload, "accountId")
+        amount = _req_cents(payload, "amountCents", positive=True)
+        pay_date = _req_date(payload, "date")
+        if pay_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data do pagamento não pode ser futura.")
+        acc = db.get(AccountRecord, acc_id)
+        if acc is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta pagadora não encontrada.")
+        if acc.archived:
+            raise CommandValidationError("ACCOUNT_ARCHIVED", "Selecione uma conta pagadora ativa.")
+        if pay_date < acc.opening_date:
+            raise CommandValidationError(
+                "BEFORE_OPENING_DATE",
+                f"Data do pagamento anterior ao saldo inicial da conta ({format_date_br(acc.opening_date)}).",
+            )
+        snap = load_consistent_snapshot(db)
+        inv_summary = next(
+            (s for s in CreditCardEngine.build_invoice_summaries(snap, today) if s.invoice.id == invoice_id),
+            None,
+        )
+        if inv_summary is None:
+            raise CommandValidationError("INVOICE_NOT_FOUND", "Fatura não encontrada.")
+        if amount > inv_summary.remaining_cents:
+            raise CommandSemanticConflictError(
+                "PAYMENT_EXCEEDS_INVOICE_REMAINING",
+                f"Pagamento ({format_brl(amount)}) excede o saldo em aberto da fatura ({format_brl(inv_summary.remaining_cents)}).",
+                entity_refs=[("invoice", invoice_id)],
+            )
+        if db.get(InvoicePaymentRecord, payment_id) is not None or db.get(TransactionRecord, cash_tx_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "ID de pagamento ou lançamento já existe.")
+        pay_time = parse_opt_time(payload.get("time"))
+        note = _opt_str(payload, "note")
+        tx = TransactionRecord(
+            id=cash_tx_id,
+            type=TransactionType.INVOICE_PAYMENT.value,
+            direction=CashFlowDirection.OUT.value,
+            description=f"Pagamento fatura {inv_summary.card.name} ({format_year_month_short(inv_summary.invoice.cycle)})",
+            amount_cents=amount,
+            category_id=None,
+            detail=None,
+            date=pay_date,
+            time=pay_time,
+            note=note,
+            account_id=acc_id,
+            source_type="INVOICE_PAYMENT",
+            source_id=payment_id,
+            created_at=now,
+            updated_at=now,
+        )
+        pay = InvoicePaymentRecord(
+            id=payment_id,
+            invoice_id=invoice_id,
+            account_id=acc_id,
+            amount_cents=amount,
+            date=pay_date,
+            time=pay_time,
+            cash_transaction_id=cash_tx_id,
+            note=note,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(tx)
+        db.flush()
+        db.add(pay)
+        db.flush()
+        collector.upsert("transaction", tx)
+        collector.upsert("invoice_payment", pay)
+        _recompute_invoice_allocations(db, invoice_id=invoice_id, now=now, collector=collector)
+        return collector
+
+    if command == "invoicePayment.delete":
+        payment_id = _req_uuid(payload, "paymentId")
+        pay = db.get(InvoicePaymentRecord, payment_id)
+        if pay is None:
+            raise CommandValidationError("PAYMENT_NOT_FOUND", "Pagamento não encontrado.")
+        invoice_id = pay.invoice_id
+        cash_tx_id = pay.cash_transaction_id
+        for alloc in db.scalars(
+            select(InvoiceAllocationRecord).where(InvoiceAllocationRecord.payment_id == payment_id)
+        ).all():
+            aid = alloc.id
+            db.delete(alloc)
+            collector.delete("invoice_allocation", aid)
+        db.flush()
+        db.delete(pay)
+        db.flush()
+        collector.delete("invoice_payment", payment_id)
+        tx = db.get(TransactionRecord, cash_tx_id)
+        if tx is not None:
+            db.delete(tx)
+            db.flush()
+            collector.delete("transaction", cash_tx_id)
+        _recompute_invoice_allocations(db, invoice_id=invoice_id, now=now, collector=collector)
+        return collector
+
+    if command == "creditAdjustment.create":
+        adj_id = _req_uuid(payload, "id")
+        purchase_id = _req_uuid(payload, "purchaseId")
+        invoice_id = _req_uuid(payload, "invoiceId")
+        amount = _req_cents(payload, "amountCents", positive=True)
+        adj_date = _req_date(payload, "date")
+        reason = _req_str(payload, "reason", max_len=500)
+        if adj_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data do estorno não pode ser futura.")
+        if db.get(CreditAdjustmentRecord, adj_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "Estorno já existe.")
+        snap = load_consistent_snapshot(db)
+        inv_summary = next(
+            (s for s in CreditCardEngine.build_invoice_summaries(snap, today) if s.invoice.id == invoice_id),
+            None,
+        )
+        if inv_summary is None:
+            raise CommandValidationError("INVOICE_NOT_FOUND", "Fatura não encontrada.")
+        purchase_items = [it for it in inv_summary.items if it.purchase.id == purchase_id]
+        if not purchase_items:
+            raise CommandValidationError("PURCHASE_NOT_IN_INVOICE", "A compra selecionada não possui parcela nesta fatura.")
+        purchase_rem = sum(it.remaining_cents for it in purchase_items)
+        max_allowed = min(inv_summary.remaining_cents, purchase_rem)
+        if amount > max_allowed:
+            raise CommandSemanticConflictError(
+                "REFUND_EXCEEDS_OPEN_BALANCE",
+                f"Na V1, o estorno é limitado ao saldo ainda em aberto nesta fatura ({format_brl(max_allowed)}).",
+                entity_refs=[("invoice", invoice_id), ("credit_purchase", purchase_id)],
+            )
+        rec = CreditAdjustmentRecord(
+            id=adj_id,
+            purchase_id=purchase_id,
+            invoice_id=invoice_id,
+            amount_cents=amount,
+            date=adj_date,
+            reason=reason,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(rec)
+        db.flush()
+        collector.upsert("credit_adjustment", rec)
+        _recompute_invoice_allocations(db, invoice_id=invoice_id, now=now, collector=collector)
+        return collector
+
+    # ==================== LOANS ====================
+    if command == "loan.create":
+        loan_id = _req_uuid(payload, "id")
+        if db.get(LoanRecord, loan_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "Empréstimo já existe.")
+        lender = _req_str(payload, "lender", max_len=120)
+        name = _req_str(payload, "name", max_len=120)
+        total_contracted = _req_cents(payload, "totalContractedCents", positive=True)
+        principal = _opt_cents(payload, "principalCents", positive=True)
+        interest_fees = _opt_cents(payload, "interestAndFeesCents")
+        loan_date = _req_date(payload, "date")
+        if loan_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data de contratação não pode ser futura.")
+        loan_time = parse_opt_time(payload.get("time"))
+        received_acc_id = _opt_uuid(payload, "receivedAccountId")
+        default_payer_id = _opt_uuid(payload, "defaultPayerAccountId") or received_acc_id
+        is_preexisting = bool(payload["isPreexisting"])
+        note = _opt_str(payload, "note")
+        raw_insts = payload.get("installments") or []
+        if not raw_insts:
+            raise CommandValidationError("VALIDATION_ERROR", "Informe ao menos uma parcela.")
+        parsed_insts = []
+        for item in raw_insts:
+            amt = _req_cents(item, "amountCents", positive=True)
+            parsed_insts.append(
+                (
+                    _req_uuid(item, "id"),
+                    int(item["sequence"]),
+                    _req_date(item, "dueDate"),
+                    amt,
+                    bool(item.get("isHistoricalPaid", False)),
+                )
+            )
+        if sum(x[3] for x in parsed_insts) != total_contracted:
+            raise CommandValidationError(
+                "INSTALLMENT_SUM_MISMATCH",
+                "A soma das parcelas deve ser exatamente igual ao valor total contratado.",
+            )
+
+        disbursement_tx_id: str | None = None
+        if not is_preexisting and received_acc_id is not None and principal is not None and principal > 0:
+            acc = db.get(AccountRecord, received_acc_id)
+            if acc is None:
+                raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta recebedora não encontrada.")
+            if acc.archived:
+                raise CommandValidationError("ACCOUNT_ARCHIVED", "Selecione uma conta ativa para entrada do valor.")
+            if loan_date < acc.opening_date:
+                raise CommandValidationError(
+                    "BEFORE_OPENING_DATE",
+                    f"A data do empréstimo não pode ser anterior ao saldo inicial da conta ({format_date_br(acc.opening_date)}).",
+                )
+            disbursement_tx_id = _opt_uuid(payload, "disbursementTransactionId") or str(uuid.uuid4())
+            if db.get(TransactionRecord, disbursement_tx_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", "disbursementTransactionId já existe.")
+            tx = TransactionRecord(
+                id=disbursement_tx_id,
+                type=TransactionType.LOAN_DISBURSEMENT.value,
+                direction=CashFlowDirection.IN.value,
+                description=f"Entrada de empréstimo: {name} ({lender})",
+                amount_cents=principal,
+                category_id=None,
+                detail=None,
+                date=loan_date,
+                time=loan_time,
+                note=note,
+                account_id=received_acc_id,
+                source_type="LOAN_DISBURSEMENT",
+                source_id=loan_id,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(tx)
+            db.flush()
+            collector.upsert("transaction", tx)
+
+        hist_count = sum(1 for x in parsed_insts if x[4])
+        loan_rec = LoanRecord(
+            id=loan_id,
+            lender=lender,
+            name=name,
+            principal_cents=principal,
+            total_contracted_cents=total_contracted,
+            interest_and_fees_cents=interest_fees,
+            date=loan_date,
+            time=loan_time,
+            received_account_id=received_acc_id,
+            default_payer_account_id=default_payer_id,
+            installment_count=len(parsed_insts),
+            historical_paid_count=hist_count,
+            is_preexisting=is_preexisting,
+            note=note,
+            disbursement_transaction_id=disbursement_tx_id,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(loan_rec)
+        db.flush()
+        collector.upsert("loan", loan_rec)
+
+        for iid, seq, due_dt, amt, is_hist in parsed_insts:
+            if db.get(LoanInstallmentRecord, iid) is not None:
+                raise CommandValidationError("DUPLICATE_ID", f"Parcela de empréstimo já existe: {iid}")
+            inst_rec = LoanInstallmentRecord(
+                id=iid,
+                loan_id=loan_id,
+                sequence=seq,
+                due_date=due_dt,
+                amount_cents=amt,
+                historical_paid_cents=amt if is_hist else 0,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(inst_rec)
+            db.flush()
+            collector.upsert("loan_installment", inst_rec)
+        return collector
+
+    if command == "loanInstallment.update":
+        inst_id = _req_uuid(payload, "installmentId")
+        due_dt = _req_date(payload, "dueDate")
+        new_amt = _req_cents(payload, "amountCents", positive=True)
+        inst = db.get(LoanInstallmentRecord, inst_id)
+        if inst is None:
+            raise CommandValidationError("INSTALLMENT_NOT_FOUND", "Parcela não encontrada.")
+        paid = (
+            sum(
+                p.amount_cents
+                for p in db.scalars(select(LoanPaymentRecord).where(LoanPaymentRecord.installment_id == inst_id)).all()
+            )
+            + inst.historical_paid_cents
+        )
+        adjs = sum(
+            a.reduction_cents
+            for a in db.scalars(select(LoanAdjustmentRecord).where(LoanAdjustmentRecord.installment_id == inst_id)).all()
+        )
+        if new_amt < paid + adjs:
+            raise CommandValidationError(
+                "AMOUNT_BELOW_PAID",
+                "Novo valor não pode ser menor que o valor já pago/ajustado nesta parcela.",
+            )
+        inst.due_date = due_dt
+        inst.amount_cents = new_amt
+        inst.updated_at = now
+        db.flush()
+        all_insts = db.scalars(select(LoanInstallmentRecord).where(LoanInstallmentRecord.loan_id == inst.loan_id)).all()
+        new_total = sum(i.amount_cents for i in all_insts)
+        if new_total > MAX_CENTS:
+            raise CommandValidationError("MONEY_OUT_OF_BOUNDS", "Soma das parcelas excede o limite monetário suportado.")
+        loan = db.get(LoanRecord, inst.loan_id)
+        if loan is None:
+            raise CommandValidationError("LOAN_NOT_FOUND", "Empréstimo não encontrado.")
+        loan.total_contracted_cents = new_total
+        loan.updated_at = now
+        db.flush()
+        collector.upsert("loan_installment", inst)
+        collector.upsert("loan", loan)
+        return collector
+
+    if command == "loanInstallment.pay":
+        payment_id = _req_uuid(payload, "paymentId")
+        cash_tx_id = _req_uuid(payload, "cashTransactionId")
+        inst_id = _req_uuid(payload, "installmentId")
+        acc_id = _req_uuid(payload, "accountId")
+        amount = _req_cents(payload, "amountCents", positive=True)
+        pay_date = _req_date(payload, "date")
+        if pay_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data do pagamento não pode ser futura.")
+        acc = db.get(AccountRecord, acc_id)
+        if acc is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta pagadora não encontrada.")
+        if acc.archived:
+            raise CommandValidationError("ACCOUNT_ARCHIVED", "Selecione uma conta pagadora ativa.")
+        if pay_date < acc.opening_date:
+            raise CommandValidationError(
+                "BEFORE_OPENING_DATE",
+                f"Data do pagamento anterior ao saldo inicial da conta ({format_date_br(acc.opening_date)}).",
+            )
+        snap = load_consistent_snapshot(db)
+        inst_summary = next(
+            (
+                i
+                for ls in LoanEngine.build_loan_summaries(snap, today)
+                for i in ls.installments
+                if i.installment.id == inst_id
+            ),
+            None,
+        )
+        if inst_summary is None:
+            raise CommandValidationError("INSTALLMENT_NOT_FOUND", "Parcela não encontrada.")
+        if amount > inst_summary.remaining_cents:
+            raise CommandSemanticConflictError(
+                "PAYMENT_EXCEEDS_INSTALLMENT_REMAINING",
+                f"Pagamento excede o saldo pendente da parcela ({format_brl(inst_summary.remaining_cents)}).",
+                entity_refs=[("loan_installment", inst_id)],
+            )
+        pay_time = parse_opt_time(payload.get("time"))
+        note = _opt_str(payload, "note")
+        tx = TransactionRecord(
+            id=cash_tx_id,
+            type=TransactionType.LOAN_PAYMENT.value,
+            direction=CashFlowDirection.OUT.value,
+            description=f"Parcela {inst_summary.installment.sequence}/{inst_summary.loan.installment_count} — {inst_summary.loan.name}",
+            amount_cents=amount,
+            category_id=None,
+            detail=None,
+            date=pay_date,
+            time=pay_time,
+            note=note,
+            account_id=acc_id,
+            source_type="LOAN_PAYMENT",
+            source_id=payment_id,
+            created_at=now,
+            updated_at=now,
+        )
+        pay = LoanPaymentRecord(
+            id=payment_id,
+            installment_id=inst_id,
+            account_id=acc_id,
+            amount_cents=amount,
+            date=pay_date,
+            time=pay_time,
+            cash_transaction_id=cash_tx_id,
+            note=note,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(tx)
+        db.flush()
+        db.add(pay)
+        db.flush()
+        collector.upsert("transaction", tx)
+        collector.upsert("loan_payment", pay)
+        return collector
+
+    if command == "loanPayment.delete":
+        payment_id = _req_uuid(payload, "paymentId")
+        pay = db.get(LoanPaymentRecord, payment_id)
+        if pay is None:
+            raise CommandValidationError("PAYMENT_NOT_FOUND", "Pagamento não encontrado.")
+        tx_id = pay.cash_transaction_id
+        db.delete(pay)
+        db.flush()
+        collector.delete("loan_payment", payment_id)
+        tx = db.get(TransactionRecord, tx_id)
+        if tx is not None:
+            db.delete(tx)
+            db.flush()
+            collector.delete("transaction", tx_id)
+        return collector
+
+    if command == "loan.settleEarly":
+        loan_id = _req_uuid(payload, "loanId")
+        acc_id = _req_uuid(payload, "accountId")
+        actual_pay = _req_cents(payload, "actualPayCents", positive=True)
+        settle_date = _req_date(payload, "date")
+        if settle_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da quitação não pode ser futura.")
+        settle_time = parse_opt_time(payload.get("time"))
+        reason = _opt_str(payload, "reason", max_len=500) or "Quitação antecipada com desconto"
+        acc = db.get(AccountRecord, acc_id)
+        if acc is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta pagadora não encontrada.")
+        if acc.archived:
+            raise CommandValidationError("ACCOUNT_ARCHIVED", "Selecione uma conta pagadora ativa.")
+        if settle_date < acc.opening_date:
+            raise CommandValidationError(
+                "BEFORE_OPENING_DATE",
+                f"Data anterior ao saldo inicial da conta ({format_date_br(acc.opening_date)}).",
+            )
+        snap = load_consistent_snapshot(db)
+        loan_summary = next((ls for ls in LoanEngine.build_loan_summaries(snap, today) if ls.loan.id == loan_id), None)
+        if loan_summary is None:
+            raise CommandValidationError("LOAN_NOT_FOUND", "Empréstimo não encontrado.")
+        try:
+            plan = LoanEngine.plan_early_full_settlement(loan_summary, actual_pay)
+        except ValueError as exc:
+            raise CommandSemanticConflictError("INVALID_SETTLEMENT", str(exc), entity_refs=[("loan", loan_id)]) from exc
+
+        pay_id_map = {
+            item["installmentId"]: (str(uuid.UUID(item["paymentId"])), str(uuid.UUID(item["cashTransactionId"])))
+            for item in (payload.get("payments") or [])
+        }
+        adj_id_map = {
+            item["installmentId"]: str(uuid.UUID(item["adjustmentId"]))
+            for item in (payload.get("adjustments") or [])
+        }
+
+        for inst_id, pay_amt in plan.per_installment_payment.items():
+            inst_sum = next(i for i in loan_summary.installments if i.installment.id == inst_id)
+            p_id, tx_id = pay_id_map.get(inst_id, (str(uuid.uuid4()), str(uuid.uuid4())))
+            tx = TransactionRecord(
+                id=tx_id,
+                type=TransactionType.LOAN_PAYMENT.value,
+                direction=CashFlowDirection.OUT.value,
+                description=f"Quitação antecipada {inst_sum.installment.sequence}/{loan_summary.loan.installment_count} — {loan_summary.loan.name}",
+                amount_cents=pay_amt,
+                category_id=None,
+                detail=None,
+                date=settle_date,
+                time=settle_time,
+                note=reason,
+                account_id=acc_id,
+                source_type="LOAN_PAYMENT",
+                source_id=p_id,
+                created_at=now,
+                updated_at=now,
+            )
+            pay = LoanPaymentRecord(
+                id=p_id,
+                installment_id=inst_id,
+                account_id=acc_id,
+                amount_cents=pay_amt,
+                date=settle_date,
+                time=settle_time,
+                cash_transaction_id=tx_id,
+                note=reason,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(tx)
+            db.flush()
+            db.add(pay)
+            db.flush()
+            collector.upsert("transaction", tx)
+            collector.upsert("loan_payment", pay)
+
+        for inst_id, disc_amt in plan.per_installment_discount.items():
+            adj_id = adj_id_map.get(inst_id, str(uuid.uuid4()))
+            adj = LoanAdjustmentRecord(
+                id=adj_id,
+                loan_id=loan_id,
+                installment_id=inst_id,
+                reduction_cents=disc_amt,
+                date=settle_date,
+                reason=reason,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(adj)
+            db.flush()
+            collector.upsert("loan_adjustment", adj)
+        return collector
+
+    if command == "loan.delete":
+        loan_id = _req_uuid(payload, "loanId")
+        loan = db.get(LoanRecord, loan_id)
+        if loan is None:
+            raise CommandValidationError("LOAN_NOT_FOUND", "Empréstimo não encontrado.")
+        insts = db.scalars(select(LoanInstallmentRecord).where(LoanInstallmentRecord.loan_id == loan_id)).all()
+        inst_ids = [i.id for i in insts]
+        if inst_ids and db.scalar(
+            select(LoanPaymentRecord.id).where(LoanPaymentRecord.installment_id.in_(inst_ids)).limit(1)
+        ) is not None:
+            raise CommandValidationError(
+                "LOAN_HAS_PAYMENTS",
+                "Exclua os pagamentos vinculados a este empréstimo antes de removê-lo.",
+            )
+        for adj in db.scalars(select(LoanAdjustmentRecord).where(LoanAdjustmentRecord.loan_id == loan_id)).all():
+            aid = adj.id
+            db.delete(adj)
+            collector.delete("loan_adjustment", aid)
+        db.flush()
+        for inst in insts:
+            iid = inst.id
+            db.delete(inst)
+            collector.delete("loan_installment", iid)
+        db.flush()
+        disb_tx_id = loan.disbursement_transaction_id
+        db.delete(loan)
+        db.flush()
+        collector.delete("loan", loan_id)
+        if disb_tx_id is not None:
+            tx = db.get(TransactionRecord, disb_tx_id)
+            if tx is not None:
+                db.delete(tx)
+                db.flush()
+                collector.delete("transaction", disb_tx_id)
+        return collector
+
+    # ==================== RECURRING RULES & OCCURRENCES ====================
+    if command in ("recurringRule.create", "recurringRule.update"):
+        rule_id = _req_uuid(payload, "id")
+        cat_type = CategoryType(payload["type"])
+        pay_method = RecurringPaymentMethod(payload["paymentMethod"])
+        desc = _req_str(payload, "description")
+        expected_amt = _req_cents(payload, "expectedAmountCents", positive=True)
+        cat_id = _req_uuid(payload, "categoryId")
+        detail = _opt_str(payload, "detail", max_len=255)
+        acc_id = _opt_uuid(payload, "accountId")
+        card_id = _opt_uuid(payload, "cardId")
+        freq = RecurringFrequency(payload["frequency"])
+        interval_val = int(payload.get("intervalValue", 1))
+        if interval_val < 1:
+            raise CommandValidationError("VALIDATION_ERROR", "Intervalo deve ser pelo menos 1.")
+        start_dt = _req_date(payload, "startDate")
+        end_dt = _opt_date(payload, "endDate")
+        if end_dt is not None and end_dt < start_dt:
+            raise CommandValidationError("VALIDATION_ERROR", "Data final anterior ao início.")
+        active = bool(payload.get("active", True))
+        note = _opt_str(payload, "note")
+
+        if pay_method == RecurringPaymentMethod.CREDIT_CARD:
+            if cat_type != CategoryType.EXPENSE:
+                raise CommandValidationError("VALIDATION_ERROR", "Recorrência em cartão só é permitida para despesas.")
+            if not card_id or db.get(CreditCardRecord, card_id) is None:
+                raise CommandValidationError("CARD_NOT_FOUND", "Selecione um cartão de crédito válido.")
+            acc_id = None
+        else:
+            if not acc_id or db.get(AccountRecord, acc_id) is None:
+                raise CommandValidationError("ACCOUNT_NOT_FOUND", "Selecione uma conta válida.")
+            card_id = None
+
+        cat = db.get(CategoryRecord, cat_id)
+        if cat is None or cat.type != cat_type.value:
+            raise CommandValidationError("CATEGORY_INVALID", "Categoria incompatível ou inexistente.")
+
+        if command == "recurringRule.create":
+            if db.get(RecurringRuleRecord, rule_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", "Regra recorrente já existe.")
+            rec = RecurringRuleRecord(
+                id=rule_id,
+                type=cat_type.value,
+                payment_method=pay_method.value,
+                description=desc,
+                expected_amount_cents=expected_amt,
+                category_id=cat_id,
+                detail=detail,
+                account_id=acc_id,
+                card_id=card_id,
+                frequency=freq.value,
+                interval_value=interval_val,
+                start_date=start_dt,
+                end_date=end_dt,
+                active=active,
+                note=note,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(rec)
+            db.flush()
+            collector.upsert("recurring_rule", rec)
+        else:
+            rec = db.get(RecurringRuleRecord, rule_id)
+            if rec is None:
+                raise CommandValidationError("RULE_NOT_FOUND", "Recorrência não encontrada.")
+            rec.type = cat_type.value
+            rec.payment_method = pay_method.value
+            rec.description = desc
+            rec.expected_amount_cents = expected_amt
+            rec.category_id = cat_id
+            rec.detail = detail
+            rec.account_id = acc_id
+            rec.card_id = card_id
+            rec.frequency = freq.value
+            rec.interval_value = interval_val
+            rec.start_date = start_dt
+            rec.end_date = end_dt
+            rec.active = active
+            rec.note = note
+            rec.updated_at = now
+            db.flush()
+            collector.upsert("recurring_rule", rec)
+            regen_from = _opt_date(payload, "regenerateFromDate") or today
+            for old_occ in db.scalars(
+                select(RecurringOccurrenceRecord).where(
+                    RecurringOccurrenceRecord.rule_id == rule_id,
+                    RecurringOccurrenceRecord.status == OccurrenceStatus.PLANNED.value,
+                    RecurringOccurrenceRecord.planned_date >= regen_from,
+                )
+            ).all():
+                oid = old_occ.id
+                db.delete(old_occ)
+                collector.delete("recurring_occurrence", oid)
+            db.flush()
+        return collector
+
+    if command == "recurringRule.setActive":
+        rule_id = _req_uuid(payload, "id")
+        rec = db.get(RecurringRuleRecord, rule_id)
+        if rec is None:
+            raise CommandValidationError("RULE_NOT_FOUND", "Recorrência não encontrada.")
+        rec.active = bool(payload["active"])
+        rec.updated_at = now
+        db.flush()
+        collector.upsert("recurring_rule", rec)
+        return collector
+
+    if command == "recurringOccurrence.generate":
+        rule_id = _req_uuid(payload, "ruleId")
+        rule = db.get(RecurringRuleRecord, rule_id)
+        if rule is None:
+            raise CommandValidationError("RULE_NOT_FOUND", "Recorrência não encontrada.")
+        existing_dates = {
+            o.planned_date
+            for o in db.scalars(select(RecurringOccurrenceRecord).where(RecurringOccurrenceRecord.rule_id == rule_id)).all()
+        }
+        for item in payload.get("occurrences") or []:
+            planned_dt = _req_date(item, "plannedDate")
+            if planned_dt in existing_dates:
+                continue
+            occ_id = _req_uuid(item, "id")
+            eff_dt = _opt_date(item, "effectiveDate") or planned_dt
+            amt = _req_cents(item, "plannedAmountCents", positive=True)
+            occ = RecurringOccurrenceRecord(
+                id=occ_id,
+                rule_id=rule_id,
+                planned_date=planned_dt,
+                effective_date=eff_dt,
+                planned_amount_cents=amt,
+                status=OccurrenceStatus.PLANNED.value,
+                realized_source_type=None,
+                realized_source_id=None,
+                override_description=None,
+                override_note=None,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(occ)
+            db.flush()
+            collector.upsert("recurring_occurrence", occ)
+            existing_dates.add(planned_dt)
+        return collector
+
+    if command == "recurringOccurrence.confirm":
+        occ_id = _req_uuid(payload, "occurrenceId")
+        actual_amt = _req_cents(payload, "actualAmountCents", positive=True)
+        actual_dt = _req_date(payload, "actualDate")
+        if actual_dt > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "Não é permitido confirmar uma ocorrência em data futura.")
+        actual_time = parse_opt_time(payload.get("actualTime"))
+        occ = db.get(RecurringOccurrenceRecord, occ_id)
+        if occ is None:
+            raise CommandValidationError("OCCURRENCE_NOT_FOUND", "Ocorrência não encontrada.")
+        if occ.status != OccurrenceStatus.PLANNED.value:
+            raise CommandSemanticConflictError(
+                "OCCURRENCE_ALREADY_PROCESSED",
+                f"Esta ocorrência já foi processada ({occ.status}) e não pode ser confirmada novamente.",
+                entity_refs=[("recurring_occurrence", occ_id)],
+            )
+        rule = db.get(RecurringRuleRecord, occ.rule_id)
+        if rule is None:
+            raise CommandValidationError("RULE_NOT_FOUND", "Regra recorrente não encontrada.")
+        desc = _opt_str(payload, "overrideDescription", max_len=255) or occ.override_description or rule.description
+
+        if rule.payment_method == RecurringPaymentMethod.CREDIT_CARD.value:
+            if not rule.card_id:
+                raise CommandValidationError("CARD_NOT_FOUND", "Cartão não configurado na recorrência.")
+            card = db.get(CreditCardRecord, rule.card_id)
+            if card is None or card.archived:
+                raise CommandValidationError("CARD_ARCHIVED", "Cartão inexistente ou arquivado.")
+            cycle = CreditCardEngine.determine_default_first_cycle(actual_dt, card.closing_day, card.due_day)
+            purchase_id = _opt_uuid(payload, "createdPurchaseId") or str(uuid.uuid4())
+            inst_id = _opt_uuid(payload, "createdInstallmentId") or str(uuid.uuid4())
+            inv_cand = payload.get("invoiceCandidate")
+            inv_cands = {inv_cand["cycle"]: str(uuid.UUID(inv_cand["id"]))} if isinstance(inv_cand, dict) else {}
+
+            purchase = CreditPurchaseRecord(
+                id=purchase_id,
+                card_id=card.id,
+                category_id=rule.category_id,
+                description=desc,
+                detail=rule.detail,
+                total_cents=actual_amt,
+                date=actual_dt,
+                time=actual_time,
+                installment_count=1,
+                first_cycle=str(cycle.cycle),
+                historical_paid_count=0,
+                note=occ.override_note or rule.note,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(purchase)
+            db.flush()
+            collector.upsert("credit_purchase", purchase)
+            _create_installments_and_invoices(
+                db,
+                purchase_id=purchase_id,
+                card=card,
+                total_cents=actual_amt,
+                installment_count=1,
+                first_cycle=cycle.cycle,
+                historical_paid_count=0,
+                installment_ids=[inst_id],
+                invoice_candidates=inv_cands,
+                now=now,
+                collector=collector,
+            )
+            occ.effective_date = actual_dt
+            occ.planned_amount_cents = actual_amt
+            occ.status = OccurrenceStatus.REALIZED.value
+            occ.realized_source_type = "CREDIT_PURCHASE"
+            occ.realized_source_id = purchase_id
+            occ.updated_at = now
+            db.flush()
+            collector.upsert("recurring_occurrence", occ)
+        else:
+            if not rule.account_id:
+                raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta não configurada na recorrência.")
+            acc = db.get(AccountRecord, rule.account_id)
+            if acc is None or acc.archived:
+                raise CommandValidationError("ACCOUNT_ARCHIVED", "Conta inexistente ou arquivada.")
+            if actual_dt < acc.opening_date:
+                raise CommandValidationError(
+                    "BEFORE_OPENING_DATE",
+                    f"Data efetiva anterior ao saldo inicial da conta ({format_date_br(acc.opening_date)}).",
+                )
+            tx_id = _opt_uuid(payload, "createdTransactionId") or str(uuid.uuid4())
+            is_income = rule.type == CategoryType.INCOME.value
+            tx = TransactionRecord(
+                id=tx_id,
+                type=TransactionType.RECEIPT.value if is_income else TransactionType.DIRECT_EXPENSE.value,
+                direction=CashFlowDirection.IN.value if is_income else CashFlowDirection.OUT.value,
+                description=desc,
+                amount_cents=actual_amt,
+                category_id=rule.category_id,
+                detail=rule.detail,
+                date=actual_dt,
+                time=actual_time,
+                note=occ.override_note or rule.note,
+                account_id=acc.id,
+                source_type="RECURRING",
+                source_id=occ.id,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(tx)
+            db.flush()
+            collector.upsert("transaction", tx)
+            occ.effective_date = actual_dt
+            occ.planned_amount_cents = actual_amt
+            occ.status = OccurrenceStatus.REALIZED.value
+            occ.realized_source_type = "TRANSACTION"
+            occ.realized_source_id = tx_id
+            occ.updated_at = now
+            db.flush()
+            collector.upsert("recurring_occurrence", occ)
+        return collector
+
+    if command == "recurringOccurrence.linkExisting":
+        occ_id = _req_uuid(payload, "occurrenceId")
+        source_type = _req_str(payload, "sourceType", max_len=32)
+        source_id = _req_uuid(payload, "sourceId")
+        if source_type not in ("TRANSACTION", "CREDIT_PURCHASE"):
+            raise CommandValidationError("VALIDATION_ERROR", "sourceType deve ser TRANSACTION ou CREDIT_PURCHASE.")
+        occ = db.get(RecurringOccurrenceRecord, occ_id)
+        if occ is None:
+            raise CommandValidationError("OCCURRENCE_NOT_FOUND", "Ocorrência não encontrada.")
+        if occ.status != OccurrenceStatus.PLANNED.value:
+            raise CommandSemanticConflictError(
+                "OCCURRENCE_ALREADY_PROCESSED",
+                "Ocorrência já processada.",
+                entity_refs=[("recurring_occurrence", occ_id)],
+            )
+        if source_type == "TRANSACTION" and db.get(TransactionRecord, source_id) is None:
+            raise CommandValidationError("SOURCE_NOT_FOUND", "Lançamento de origem não encontrado.")
+        if source_type == "CREDIT_PURCHASE" and db.get(CreditPurchaseRecord, source_id) is None:
+            raise CommandValidationError("SOURCE_NOT_FOUND", "Compra de origem não encontrada.")
+        occ.status = OccurrenceStatus.REALIZED.value
+        occ.realized_source_type = source_type
+        occ.realized_source_id = source_id
+        occ.updated_at = now
+        db.flush()
+        collector.upsert("recurring_occurrence", occ)
+        return collector
+
+    if command == "recurringOccurrence.update":
+        occ_id = _req_uuid(payload, "occurrenceId")
+        eff_dt = _req_date(payload, "effectiveDate")
+        amt = _req_cents(payload, "plannedAmountCents", positive=True)
+        status = OccurrenceStatus(payload["status"])
+        if status == OccurrenceStatus.REALIZED:
+            raise CommandValidationError("VALIDATION_ERROR", "Use recurringOccurrence.confirm para realizar ocorrência.")
+        occ = db.get(RecurringOccurrenceRecord, occ_id)
+        if occ is None:
+            raise CommandValidationError("OCCURRENCE_NOT_FOUND", "Ocorrência não encontrada.")
+        if occ.status == OccurrenceStatus.REALIZED.value:
+            raise CommandSemanticConflictError(
+                "OCCURRENCE_ALREADY_REALIZED",
+                "Ocorrência já realizada não pode ter estado alterado aqui.",
+                entity_refs=[("recurring_occurrence", occ_id)],
+            )
+        occ.effective_date = eff_dt
+        occ.planned_amount_cents = amt
+        occ.status = status.value
+        occ.override_description = _opt_str(payload, "overrideDescription", max_len=255)
+        occ.updated_at = now
+        db.flush()
+        collector.upsert("recurring_occurrence", occ)
+        return collector
+
+    # ==================== BUDGETS ====================
+    if command == "budget.upsert":
+        budget_id = _req_uuid(payload, "id")
+        cat_id = _req_uuid(payload, "categoryId")
+        ym = _req_ym(payload, "yearMonth")
+        limit_cents = _req_cents(payload, "limitCents", positive=True)
+        warn_pct = int(payload.get("warningThresholdPercent", 80))
+        exc_pct = int(payload.get("exceededThresholdPercent", 100))
+        repeat = bool(payload.get("repeatFollowingMonths", True))
+        if not (1 <= warn_pct <= 100 and warn_pct <= exc_pct <= 200):
+            raise CommandValidationError("VALIDATION_ERROR", "Limiares de alerta inválidos.")
+        cat = db.get(CategoryRecord, cat_id)
+        if cat is None or cat.type != CategoryType.EXPENSE.value:
+            raise CommandValidationError("CATEGORY_INVALID", "Orçamentos são permitidos apenas para categorias de despesa.")
+        existing = db.scalar(
+            select(BudgetRecord).where(BudgetRecord.category_id == cat_id, BudgetRecord.year_month == str(ym))
+        )
+        if existing is not None:
+            existing.limit_cents = limit_cents
+            existing.warning_threshold_percent = warn_pct
+            existing.exceeded_threshold_percent = exc_pct
+            existing.repeat_following_months = repeat
+            existing.updated_at = now
+            db.flush()
+            collector.upsert("budget", existing)
+        else:
+            rec = BudgetRecord(
+                id=budget_id,
+                category_id=cat_id,
+                year_month=str(ym),
+                limit_cents=limit_cents,
+                warning_threshold_percent=warn_pct,
+                exceeded_threshold_percent=exc_pct,
+                repeat_following_months=repeat,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(rec)
+            db.flush()
+            collector.upsert("budget", rec)
+        return collector
+
+    if command == "budget.delete":
+        budget_id = _req_uuid(payload, "id")
+        rec = db.get(BudgetRecord, budget_id)
+        if rec is None:
+            raise CommandValidationError("BUDGET_NOT_FOUND", "Orçamento não encontrado.")
+        db.delete(rec)
+        db.flush()
+        collector.delete("budget", budget_id)
+        return collector
+
+    # ==================== GOALS & RESERVATIONS ====================
+    if command in ("goal.create", "goal.update"):
+        goal_id = _req_uuid(payload, "id")
+        name = _req_str(payload, "name", max_len=120)
+        target = _req_cents(payload, "targetCents", positive=True)
+        deadline = _opt_date(payload, "deadline")
+        color_hex = int(payload["colorHex"])
+        icon_name = _req_str(payload, "iconName", max_len=64)
+        state = GoalState(payload.get("state", GoalState.ACTIVE.value))
+        note = _opt_str(payload, "note")
+        if command == "goal.create":
+            if db.get(GoalRecord, goal_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", "Meta já existe.")
+            rec = GoalRecord(
+                id=goal_id,
+                name=name,
+                target_cents=target,
+                deadline=deadline,
+                color_hex=color_hex,
+                icon_name=icon_name,
+                state=state.value,
+                note=note,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(rec)
+            db.flush()
+            collector.upsert("goal", rec)
+        else:
+            rec = db.get(GoalRecord, goal_id)
+            if rec is None:
+                raise CommandValidationError("GOAL_NOT_FOUND", "Meta não encontrada.")
+            rec.name = name
+            rec.target_cents = target
+            rec.deadline = deadline
+            rec.color_hex = color_hex
+            rec.icon_name = icon_name
+            rec.state = state.value
+            rec.note = note
+            rec.updated_at = now
+            db.flush()
+            collector.upsert("goal", rec)
+        return collector
+
+    if command == "goal.reserve":
+        ev_id = _req_uuid(payload, "eventId")
+        goal_id = _req_uuid(payload, "goalId")
+        acc_id = _req_uuid(payload, "accountId")
+        amount = _req_cents(payload, "amountCents", positive=True)
+        ev_date = _req_date(payload, "date")
+        if ev_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da reserva não pode ser futura.")
+        if db.get(GoalReservationEventRecord, ev_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "Evento de reserva já existe.")
+        snap = load_consistent_snapshot(db)
+        goal = next((g for g in snap.goals if g.id == goal_id), None)
+        if goal is None:
+            raise CommandValidationError("GOAL_NOT_FOUND", "Meta não encontrada.")
+        if goal.state == GoalState.ARCHIVED:
+            raise CommandValidationError("GOAL_ARCHIVED", "Meta arquivada não aceita novas reservas.")
+        acc_sum = next(
+            (s for s in AccountBalanceEngine.compute_consolidated(snap, today).account_summaries if s.account.id == acc_id),
+            None,
+        )
+        if acc_sum is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta não encontrada.")
+        if acc_sum.account.archived:
+            raise CommandValidationError("ACCOUNT_ARCHIVED", "Conta arquivada não permite novas reservas.")
+        if acc_sum.free_balance_cents <= 0 or amount > acc_sum.free_balance_cents:
+            raise CommandSemanticConflictError(
+                "INSUFFICIENT_FREE_BALANCE",
+                f"Saldo livre insuficiente nesta conta ({format_brl(acc_sum.free_balance_cents)} disponível).",
+                entity_refs=[("account", acc_id), ("goal", goal_id)],
+            )
+        rec = GoalReservationEventRecord(
+            id=ev_id,
+            goal_id=goal_id,
+            account_id=acc_id,
+            signed_amount_cents=amount,
+            date=ev_date,
+            note=_opt_str(payload, "note"),
+            linked_transfer_id=None,
+            created_at=now,
+        )
+        db.add(rec)
+        db.flush()
+        collector.upsert("goal_reservation_event", rec)
+        return collector
+
+    if command == "goal.release":
+        ev_id = _req_uuid(payload, "eventId")
+        goal_id = _req_uuid(payload, "goalId")
+        acc_id = _req_uuid(payload, "accountId")
+        amount = _req_cents(payload, "amountCents", positive=True)
+        ev_date = _req_date(payload, "date")
+        if ev_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da liberação não pode ser futura.")
+        if db.get(GoalReservationEventRecord, ev_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "Evento de liberação já existe.")
+        snap = load_consistent_snapshot(db)
+        reserved = sum(
+            e.signed_amount_cents
+            for e in snap.goal_reservation_events
+            if e.goal_id == goal_id and e.account_id == acc_id
+        )
+        if amount > reserved:
+            raise CommandSemanticConflictError(
+                "RELEASE_EXCEEDS_RESERVED",
+                f"Valor excede o total reservado nesta conta para esta meta ({format_brl(reserved)}).",
+                entity_refs=[("account", acc_id), ("goal", goal_id)],
+            )
+        rec = GoalReservationEventRecord(
+            id=ev_id,
+            goal_id=goal_id,
+            account_id=acc_id,
+            signed_amount_cents=-amount,
+            date=ev_date,
+            note=_opt_str(payload, "note"),
+            linked_transfer_id=None,
+            created_at=now,
+        )
+        db.add(rec)
+        db.flush()
+        collector.upsert("goal_reservation_event", rec)
+        return collector
+
+    # ==================== REMINDER PREFERENCES ====================
+    if command == "reminderPreference.upsert":
+        pref_id = _req_str(payload, "id", max_len=36)
+        rem_type = ReminderType(payload["type"])
+        enabled = bool(payload["enabled"])
+        days_before = max(0, min(60, int(payload["daysBefore"])))
+        hour = max(0, min(23, int(payload["preferredHour"])))
+        minute = max(0, min(59, int(payload["preferredMinute"])))
+        existing = db.scalar(select(ReminderPreferenceRecord).where(ReminderPreferenceRecord.type == rem_type.value))
+        if existing is not None:
+            existing.enabled = enabled
+            existing.days_before = days_before
+            existing.preferred_hour = hour
+            existing.preferred_minute = minute
+            existing.updated_at = now
+            db.flush()
+            collector.upsert("reminder_preference", existing)
+        else:
+            rec = ReminderPreferenceRecord(
+                id=pref_id,
+                type=rem_type.value,
+                enabled=enabled,
+                days_before=days_before,
+                preferred_hour=hour,
+                preferred_minute=minute,
+                updated_at=now,
+            )
+            db.add(rec)
+            db.flush()
+            collector.upsert("reminder_preference", rec)
+        return collector
+
+    raise CommandValidationError("UNKNOWN_COMMAND", f"Comando não suportado: {command}")

@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date
+from enum import StrEnum
+
+from app.domain.finance.models import FinanceSnapshot, Loan, LoanAdjustment, LoanInstallment, LoanPayment
+from app.domain.money import calculate_percentage
+
+
+class LoanInstallmentState(StrEnum):
+    PENDING = "PENDING"
+    PARTIALLY_PAID = "PARTIALLY_PAID"
+    PAID = "PAID"
+    OVERDUE = "OVERDUE"
+
+
+@dataclass(frozen=True)
+class LoanInstallmentSummary:
+    installment: LoanInstallment
+    loan: Loan
+    adjusted_reduction_cents: int
+    net_amount_cents: int
+    historical_paid_cents: int
+    cash_paid_cents: int
+    total_paid_cents: int
+    remaining_cents: int
+    state: LoanInstallmentState
+    payments: list[LoanPayment]
+    adjustments: list[LoanAdjustment]
+
+
+@dataclass(frozen=True)
+class LoanSummary:
+    loan: Loan
+    total_contracted_cents: int
+    total_discounted_cents: int
+    net_obligation_cents: int
+    historical_paid_cents: int
+    cash_paid_cents: int
+    total_paid_cents: int
+    remaining_cents: int
+    paid_installment_count: int
+    total_installment_count: int
+    monetary_progress_percent: float
+    next_due_installment: LoanInstallmentSummary | None
+    is_paid_off: bool
+    has_overdue: bool
+    installments: list[LoanInstallmentSummary]
+
+
+@dataclass(frozen=True)
+class EarlySettlementPlan:
+    total_remaining_before_cents: int
+    actual_pay_cents: int
+    total_discount_cents: int
+    per_installment_payment: dict[str, int]
+    per_installment_discount: dict[str, int]
+
+
+class LoanEngine:
+    """Exact port of Kotlin LoanEngine."""
+
+    @staticmethod
+    def build_loan_summaries(
+        snapshot: FinanceSnapshot,
+        as_of_date: date,
+    ) -> list[LoanSummary]:
+        installments_by_loan: dict[str, list[LoanInstallment]] = defaultdict(list)
+        for inst in snapshot.loan_installments:
+            installments_by_loan[inst.loan_id].append(inst)
+        payments_by_inst: dict[str, list[LoanPayment]] = defaultdict(list)
+        for pay in snapshot.loan_payments:
+            payments_by_inst[pay.installment_id].append(pay)
+        adjustments_by_inst: dict[str, list[LoanAdjustment]] = defaultdict(list)
+        for adj in snapshot.loan_adjustments:
+            adjustments_by_inst[adj.installment_id].append(adj)
+
+        summaries: list[LoanSummary] = []
+        for loan in snapshot.loans:
+            raw_insts = sorted(installments_by_loan.get(loan.id, []), key=lambda i: i.sequence)
+            inst_summaries: list[LoanInstallmentSummary] = []
+            for inst in raw_insts:
+                payments = sorted(
+                    payments_by_inst.get(inst.id, []),
+                    key=lambda p: (p.date, p.created_at),
+                    reverse=True,
+                )
+                adjustments = list(adjustments_by_inst.get(inst.id, []))
+                reduction = min(sum(a.reduction_cents for a in adjustments), inst.amount_cents)
+                net_amount = max(0, inst.amount_cents - reduction)
+                cash_paid = sum(p.amount_cents for p in payments)
+                total_paid = min(inst.historical_paid_cents + cash_paid, net_amount)
+                remaining = max(0, net_amount - total_paid)
+                if remaining == 0:
+                    state = LoanInstallmentState.PAID
+                elif as_of_date > inst.due_date:
+                    state = LoanInstallmentState.OVERDUE
+                elif total_paid > 0:
+                    state = LoanInstallmentState.PARTIALLY_PAID
+                else:
+                    state = LoanInstallmentState.PENDING
+                inst_summaries.append(
+                    LoanInstallmentSummary(
+                        installment=inst,
+                        loan=loan,
+                        adjusted_reduction_cents=reduction,
+                        net_amount_cents=net_amount,
+                        historical_paid_cents=inst.historical_paid_cents,
+                        cash_paid_cents=cash_paid,
+                        total_paid_cents=total_paid,
+                        remaining_cents=remaining,
+                        state=state,
+                        payments=payments,
+                        adjustments=adjustments,
+                    )
+                )
+
+            total_contracted = loan.total_contracted_cents
+            total_discounted = sum(i.adjusted_reduction_cents for i in inst_summaries)
+            net_obligation = max(0, total_contracted - total_discounted)
+            historical_paid = sum(i.historical_paid_cents for i in inst_summaries)
+            cash_paid = sum(i.cash_paid_cents for i in inst_summaries)
+            total_paid = sum(i.total_paid_cents for i in inst_summaries)
+            remaining = sum(i.remaining_cents for i in inst_summaries)
+            paid_count = sum(1 for i in inst_summaries if i.remaining_cents == 0)
+            next_due = next((i for i in inst_summaries if i.remaining_cents > 0), None)
+            has_overdue = any(i.state == LoanInstallmentState.OVERDUE for i in inst_summaries)
+            settled_base = max(1, total_contracted)
+            settled_value = min(total_paid + total_discounted, total_contracted)
+
+            summaries.append(
+                LoanSummary(
+                    loan=loan,
+                    total_contracted_cents=total_contracted,
+                    total_discounted_cents=total_discounted,
+                    net_obligation_cents=net_obligation,
+                    historical_paid_cents=historical_paid,
+                    cash_paid_cents=cash_paid,
+                    total_paid_cents=total_paid,
+                    remaining_cents=remaining,
+                    paid_installment_count=paid_count,
+                    total_installment_count=loan.installment_count,
+                    monetary_progress_percent=calculate_percentage(settled_value, settled_base),
+                    next_due_installment=next_due,
+                    is_paid_off=remaining == 0,
+                    has_overdue=has_overdue,
+                    installments=inst_summaries,
+                )
+            )
+
+        return sorted(
+            summaries,
+            key=lambda s: (
+                s.is_paid_off,
+                s.next_due_installment.installment.due_date if s.next_due_installment else date.max,
+            ),
+        )
+
+    @staticmethod
+    def plan_early_full_settlement(
+        summary: LoanSummary,
+        actual_pay_cents: int,
+    ) -> EarlySettlementPlan:
+        pending = sorted(
+            (i for i in summary.installments if i.remaining_cents > 0),
+            key=lambda i: i.installment.sequence,
+        )
+        total_remaining = sum(i.remaining_cents for i in pending)
+        if total_remaining <= 0:
+            raise ValueError("Empréstimo já está quitado.")
+        if not (1 <= actual_pay_cents <= total_remaining):
+            raise ValueError("Valor de quitação deve ser positivo e não exceder o saldo restante.")
+
+        total_discount = total_remaining - actual_pay_cents
+        pay_left = actual_pay_cents
+        pay_map: dict[str, int] = {}
+        discount_map: dict[str, int] = {}
+
+        for inst in pending:
+            pay_for_inst = min(pay_left, inst.remaining_cents)
+            discount_for_inst = inst.remaining_cents - pay_for_inst
+            if pay_for_inst > 0:
+                pay_map[inst.installment.id] = pay_for_inst
+            if discount_for_inst > 0:
+                discount_map[inst.installment.id] = discount_for_inst
+            pay_left -= pay_for_inst
+
+        return EarlySettlementPlan(
+            total_remaining_before_cents=total_remaining,
+            actual_pay_cents=actual_pay_cents,
+            total_discount_cents=total_discount,
+            per_installment_payment=pay_map,
+            per_installment_discount=discount_map,
+        )

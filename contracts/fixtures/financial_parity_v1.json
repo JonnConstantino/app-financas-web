@@ -1,0 +1,190 @@
+{
+  "fixtureVersion": 1,
+  "androidReferenceRepo": "JonnConstantino/app-financas-android",
+  "androidReferenceSha": "82578f4c3efba87484865dfa2739691d165bf4f6",
+  "moneyConstants": {
+    "maxCents": "99999999999",
+    "minCents": "-99999999999"
+  },
+  "moneyAndDateCases": [
+    {
+      "id": "split_10000_in_3",
+      "operation": "splitInstallments",
+      "input": { "totalCents": "10000", "count": 3 },
+      "expected": ["3334", "3333", "3333"]
+    },
+    {
+      "id": "clamp_day_31_feb_non_leap_leap_mar",
+      "operation": "clampDayOfMonth",
+      "inputs": [
+        { "yearMonth": "2026-02", "day": 31, "expected": "2026-02-28" },
+        { "yearMonth": "2028-02", "day": 31, "expected": "2028-02-29" },
+        { "yearMonth": "2026-03", "day": 31, "expected": "2026-03-31" }
+      ]
+    },
+    {
+      "id": "credit_card_cycle_window_day_31",
+      "operation": "computeCycleWindow",
+      "inputs": [
+        { "cycle": "2026-02", "closingDay": 31, "dueDay": 10, "expectedClosingDate": "2026-02-28", "expectedDueDate": "2026-03-10" },
+        { "cycle": "2026-03", "closingDay": 31, "dueDay": 10, "expectedClosingDate": "2026-03-31", "expectedDueDate": "2026-04-10" }
+      ]
+    },
+    {
+      "id": "purchase_on_closing_day_goes_to_next_cycle",
+      "operation": "determineDefaultFirstCycle",
+      "input": { "purchaseDate": "2026-03-31", "closingDay": 31, "dueDay": 10 },
+      "expectedCycle": "2026-04"
+    },
+    {
+      "id": "last_n_days_3_inclusive",
+      "operation": "resolvePeriod",
+      "input": { "preset": "LAST_N_DAYS", "today": "2026-12-08", "lastNDays": 3 },
+      "expected": { "start": "2026-12-06", "end": "2026-12-08", "dayCountInclusive": 3 }
+    }
+  ],
+  "financialScenarios": [
+    {
+      "id": "section_12_official_example",
+      "sourceTest": "FinancialCoreRulesTest.section 12 official financial integrity example matches to the exact cent",
+      "asOfDate": "2026-12-15",
+      "dateRange": { "start": "2026-12-01", "end": "2026-12-31" },
+      "expectedBeforePayment": {
+        "consolidatedBalanceCents": "140000",
+        "accountBalances": { "acc1": "120000", "acc2": "20000" },
+        "budgetMode": {
+          "incomeCents": "50000",
+          "expenseCents": "20000",
+          "realizedExpenseCents": "10000",
+          "pendingExpenseCents": "10000",
+          "resultCents": "30000",
+          "totalCreditCardDebtCents": "30000"
+        }
+      },
+      "expectedAfterFirstInvoicePayment": {
+        "consolidatedBalanceCents": "130000",
+        "budgetMode": {
+          "expenseCents": "20000",
+          "realizedExpenseCents": "20000",
+          "pendingExpenseCents": "0",
+          "totalCreditCardDebtCents": "20000"
+        },
+        "purchasesMode": {
+          "expenseCents": "40000"
+        },
+        "cashMode": {
+          "expenseCents": "20000"
+        }
+      }
+    },
+    {
+      "id": "loan_new_and_early_settlement_discount",
+      "sourceTest": "FinancialCoreRulesTest.new loan increases cash without counting as income and early settlement with discount zeros debt without income",
+      "asOfDate": "2026-12-15",
+      "expected": {
+        "balanceAfterDisbursementCents": "200000",
+        "incomeAfterDisbursementCents": "0",
+        "loanDebtBeforeSettlementCents": "120000",
+        "actualPayCents": "105000",
+        "totalDiscountCents": "15000",
+        "balanceAfterSettlementCents": "95000",
+        "loanDebtAfterSettlementCents": "0",
+        "incomeAfterSettlementCents": "0"
+      }
+    },
+    {
+      "id": "refund_prior_period_negative_net_purchases",
+      "sourceTest": "FinancialCoreRulesTest.refund from prior period in PURCHASES mode yields negative net expense and updates calendar cleanly",
+      "asOfDate": "2026-12-15",
+      "expected": {
+        "grossExpenseCents": "0",
+        "refundsCents": "20000",
+        "expenseCents": "-20000",
+        "realizedExpenseCents": "-20000",
+        "resultCents": "120000",
+        "breakdownSumCents": "-20000",
+        "calendarDay20261206RealizedExpenseCents": "-20000",
+        "calendarDay20261206IntensityLevel": 0
+      }
+    },
+    {
+      "id": "refund_exceeding_one_category_keeps_breakdown_sum",
+      "sourceTest": "FinancialCoreRulesTest.refund exceeding one category expense keeps breakdown sum, positive percentages and result consistent",
+      "asOfDate": "2026-12-15",
+      "expected": {
+        "grossExpenseCents": "40000",
+        "refundsCents": "15000",
+        "expenseCents": "25000",
+        "resultCents": "-25000",
+        "marketNetCents": "30000",
+        "marketPercentage": 100.0,
+        "healthNetCents": "-5000",
+        "healthGrossCents": "10000",
+        "healthRefundCents": "15000",
+        "healthPercentage": 0.0
+      }
+    },
+    {
+      "id": "partial_invoice_payment_plus_refund_consistency",
+      "sourceTest": "FinancialCoreRulesTest.partial invoice payment followed by refund maintains consistency across invoice, budget and cash modes",
+      "asOfDate": "2026-12-15",
+      "expected": {
+        "invoiceGrossCents": "20000",
+        "invoiceAdjustmentCents": "5000",
+        "invoiceNetTotalCents": "15000",
+        "invoiceTotalPaidCents": "12000",
+        "invoiceRemainingCents": "3000",
+        "budgetExpenseCents": "15000",
+        "budgetRealizedCents": "12000",
+        "budgetPendingCents": "3000",
+        "cashExpenseCents": "12000"
+      }
+    },
+    {
+      "id": "historical_opening_date_and_reservations",
+      "sourceTest": "PlanningAndGoalsEngineTest.historical query excludes account opening balance and reservations prior to their dates",
+      "expected": {
+        "2026-05-31": { "balanceCents": "0", "reservedCents": "0", "goalReservedCents": "0" },
+        "2026-06-15": { "balanceCents": "100000", "reservedCents": "30000", "freeBalanceCents": "70000", "goalReservedCents": "30000" },
+        "2026-07-10": { "balanceCents": "100000", "reservedCents": "50000", "goalReservedCents": "50000" }
+      }
+    },
+    {
+      "id": "long_term_recurrence_past_5_years",
+      "sourceTest": "PlanningAndGoalsEngineTest.long-term daily, weekly and monthly recurrences continue generating past 5 years without truncation",
+      "expected": {
+        "dailyJan2026Count": 31,
+        "weeklyJan2026Dates": ["2026-01-05", "2026-01-12", "2026-01-19", "2026-01-26"],
+        "monthlySpring2028Dates": ["2028-01-31", "2028-02-29", "2028-03-31", "2028-04-30"]
+      }
+    },
+    {
+      "id": "projection_future_entries_transfers_and_no_duplication",
+      "sourceTest": "PlanningAndGoalsEngineTest.cashflow projection handles future direct entries, per-account transfers, realized recurrences and partial debts without duplication",
+      "asOfDate": "2026-12-05",
+      "expected": {
+        "consolidated": { "startingBalanceCents": "100000", "inflowsCents": "40000", "outflowsCents": "40000", "closingBalanceCents": "100000" },
+        "acc1": { "startingBalanceCents": "80000", "inflowsCents": "40000", "outflowsCents": "70000", "closingBalanceCents": "50000" },
+        "acc2": { "startingBalanceCents": "20000", "inflowsCents": "30000", "outflowsCents": "0", "closingBalanceCents": "50000" }
+      }
+    },
+    {
+      "id": "projection_budget_scenario_and_intra_month_negative_dip",
+      "sourceTest": "PlanningAndGoalsEngineTest.budget scenario avoids overlapping planned recurrence and projection detects intra-month negative dip",
+      "asOfDate": "2026-12-05",
+      "expected": {
+        "withoutBudget": {
+          "closingBalanceCents": "70000",
+          "lowestProjectedBalanceCents": "-30000",
+          "lowestBalanceDate": "2026-12-10",
+          "hasIntraMonthNegativeBalance": true,
+          "hasNegativeBalanceRisk": true
+        },
+        "withBudget": {
+          "budgetScenarioExtraOutflowCents": "60000",
+          "closingBalanceCents": "10000"
+        }
+      }
+    }
+  ]
+}

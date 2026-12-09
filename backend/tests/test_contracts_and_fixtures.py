@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+import json
+from datetime import date
+
+import yaml
+
+from app.domain.dates import YearMonth, clamp_day_of_month, compute_cycle_window, determine_default_first_cycle, resolve_period
+from app.domain.enums import PeriodPreset
+from app.domain.money import MAX_CENTS, parse_cents_string, split_installments
+from tests.conftest import REPO_ROOT
+
+
+def test_openapi_v1_contract_is_valid_and_covers_required_sync_paths() -> None:
+    spec_path = REPO_ROOT / "contracts" / "openapi-v1.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    assert spec["openapi"] == "3.1.0"
+    assert spec["info"]["version"] == "1.0.0"
+    assert spec["info"]["x-contract-frozen"] is True
+    assert spec["info"]["x-android-reference-sha"] == "82578f4c3efba87484865dfa2739691d165bf4f6"
+    required_paths = {
+        "/health",
+        "/devices/pair",
+        "/sync/bootstrap",
+        "/sync/push",
+        "/sync/pull",
+        "/sync/operations/{operationId}",
+        "/sync/status",
+    }
+    assert required_paths.issubset(set(spec["paths"].keys()))
+    assert spec["components"]["schemas"]["HealthResponse"]["properties"]["service"]["const"] == "financas"
+    assert spec["components"]["schemas"]["HealthResponse"]["properties"]["protocolVersion"]["const"] == 1
+
+
+def test_command_catalog_matches_android_sha_and_has_unique_commands() -> None:
+    catalog_path = REPO_ROOT / "contracts" / "command-catalog-v1.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    assert catalog["protocolVersion"] == 1
+    assert catalog["androidReferenceSha"] == "82578f4c3efba87484865dfa2739691d165bf4f6"
+    names = [entry["command"] for entry in catalog["commands"]]
+    assert len(names) == len(set(names))
+    assert len(names) >= 40
+    assert "directTransaction.create" in names
+    assert "transfer.create" in names
+    assert "invoice.pay" in names
+    assert "loan.settleEarly" in names
+    assert "recurringOccurrence.confirm" in names
+
+
+def test_financial_parity_fixtures_money_and_date_cases_pass() -> None:
+    fixture_path = REPO_ROOT / "contracts" / "fixtures" / "financial_parity_v1.json"
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert data["androidReferenceSha"] == "82578f4c3efba87484865dfa2739691d165bf4f6"
+    assert parse_cents_string(data["moneyConstants"]["maxCents"]) == MAX_CENTS
+
+    cases = {c["id"]: c for c in data["moneyAndDateCases"]}
+
+    split_case = cases["split_10000_in_3"]
+    got_split = split_installments(parse_cents_string(split_case["input"]["totalCents"]), split_case["input"]["count"])
+    assert [str(v) for v in got_split] == split_case["expected"]
+
+    for item in cases["clamp_day_31_feb_non_leap_leap_mar"]["inputs"]:
+        got = clamp_day_of_month(YearMonth.parse(item["yearMonth"]), item["day"])
+        assert got.isoformat() == item["expected"]
+
+    for item in cases["credit_card_cycle_window_day_31"]["inputs"]:
+        closing, due = compute_cycle_window(YearMonth.parse(item["cycle"]), item["closingDay"], item["dueDay"])
+        assert closing.isoformat() == item["expectedClosingDate"]
+        assert due.isoformat() == item["expectedDueDate"]
+
+    on_closing = cases["purchase_on_closing_day_goes_to_next_cycle"]
+    got_cycle = determine_default_first_cycle(
+        date.fromisoformat(on_closing["input"]["purchaseDate"]),
+        on_closing["input"]["closingDay"],
+        on_closing["input"]["dueDay"],
+    )
+    assert str(got_cycle) == on_closing["expectedCycle"]
+
+    last_n = cases["last_n_days_3_inclusive"]
+    got_range = resolve_period(
+        PeriodPreset(last_n["input"]["preset"]),
+        date.fromisoformat(last_n["input"]["today"]),
+        last_n_days=last_n["input"]["lastNDays"],
+    )
+    assert got_range.start.isoformat() == last_n["expected"]["start"]
+    assert got_range.end.isoformat() == last_n["expected"]["end"]
+    assert got_range.day_count_inclusive() == last_n["expected"]["dayCountInclusive"]

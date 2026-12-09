@@ -1,0 +1,24 @@
+# Congelamento de Contrato v1.0.0 — `app-financas-web` ↔ `app-financas-android`
+
+**Data de congelamento:** 2026-12-09  
+**Protocolo:** `protocolVersion = 1` (`schemaVersion = 1`, `commandVersion = 1`)  
+**Referência Android auditada:** `JonnConstantino/app-financas-android` @ `82578f4c3efba87484865dfa2739691d165bf4f6`  
+**Artefatos congelados:**
+- [`openapi-v1.yaml`](openapi-v1.yaml) (`version: 1.0.0`, `x-contract-frozen: true`)
+- [`command-catalog-v1.json`](command-catalog-v1.json) & [`command-catalog-v1.md`](command-catalog-v1.md) (46 comandos)
+- [`fixtures/financial_parity_v1.json`](fixtures/financial_parity_v1.json) & [`fixtures/sync_contract_v1.json`](fixtures/sync_contract_v1.json)
+
+## Divergências e Observações Documentadas (Sem Alteração Unilateral de `CONTRATO_SYNC_V1.md`)
+
+1. **IDs de `reminder_preferences` no Android V1:**
+   - Em `DefaultSeeds.kt`, os 5 registros padrão usam strings fixas (`"rem_invoice_due"`, etc.) em vez de UUID v4.
+   - O backend aceita IDs de até 36 caracteres para `reminder_preference` e usa `type` como chave natural única, evitando rejeição no bootstrap `seed` vindo do Android V1 existente sem alterar unilateralmente o contrato de UUIDs das 20 entidades financeiras.
+2. **Alocações de fatura (`invoice_allocations`):**
+   - `CreditCardEngine.computeDeterministicAllocations` no Android gera UUIDs novos a cada recomputação. No contrato v1, o servidor recomputa deterministicamente na mesma transação e devolve os tombstones das alocações antigas + upserts canônicos das novas em `changes`. Clientes Android devem aceitar os IDs canônicos devolvidos no commit de `invoice.pay`, `invoicePayment.delete` e `creditAdjustment.create`.
+3. **Valores de `realizedSourceType` em `RecurringOccurrence`:**
+   - `FinanceRepository.kt` grava `"TRANSACTION"` ou `"CREDIT_PURCHASE"` (enquanto uma fixture unitária antiga em `PlanningAndGoalsEngineTest.kt` usava `"DIRECT_EXPENSE"`). O contrato v1 fixa os valores reais de produção do repositório (`"TRANSACTION"` | `"CREDIT_PURCHASE"`).
+4. **Representação monetária em Backup V1 vs. API Sync V1:**
+   - O codec portável `MY_FINANCE_BACKUP` v1 preserva números inteiros JSON (`Long`) e `epochMillis` exatamente como `BackupCodecImpl.kt` no Android, garantindo compatibilidade de arquivo.
+   - Todos os endpoints `/api/v1` (web e sync) seguem estritamente `CONTRATO_SYNC_V1.md`: dinheiro como string decimal inteira assinada, datas `YYYY-MM-DD`, competências `YYYY-MM`, timestamps UTC RFC3339 e revisões/cursores como strings decimais.
+5. **Restore autoritativo e cursor:**
+   - Conforme `CONTRATO_SYNC_V1.md`, `POST /api/v1/backup/restore` gera um novo `epoch` e reinicia o journal do novo epoch em `currentCursor = "0"`. Dispositivos com o `epoch` anterior recebem `409 EPOCH_MISMATCH` até realizarem `join` explícito (ou revogação opcional imediata via `revokeAllDevices=true`).

@@ -1,0 +1,377 @@
+{
+  "protocolVersion": 1,
+  "commandVersion": 1,
+  "androidReferenceRepo": "JonnConstantino/app-financas-android",
+  "androidReferenceSha": "82578f4c3efba87484865dfa2739691d165bf4f6",
+  "revisionReferencePattern": "^\\$ref:[0-9a-fA-F-]{36}:[a-z_]+:[0-9a-fA-F-]{36}$",
+  "commands": [
+    {
+      "command": "account.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.createAccount",
+      "requiredExpectedRevisions": [],
+      "requiredPayloadFields": ["id", "name", "type", "openingBalanceCents", "openingDate", "colorHex", "iconName"],
+      "affectedEntities": ["account"]
+    },
+    {
+      "command": "account.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.updateAccount",
+      "requiredExpectedRevisions": ["account:id"],
+      "requiredPayloadFields": ["id", "name", "type", "openingBalanceCents", "openingDate", "colorHex", "iconName"],
+      "affectedEntities": ["account"]
+    },
+    {
+      "command": "account.archive",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.archiveAccount",
+      "requiredExpectedRevisions": ["account:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["account"]
+    },
+    {
+      "command": "account.unarchive",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.unarchiveAccount",
+      "requiredExpectedRevisions": ["account:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["account"]
+    },
+    {
+      "command": "account.reconcile",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.reconcileAccountBalance",
+      "requiredExpectedRevisions": ["account:accountId"],
+      "requiredPayloadFields": ["accountId", "adjustmentTransactionId", "informedBalanceCents", "date", "justification"],
+      "affectedEntities": ["transaction"]
+    },
+    {
+      "command": "category.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.createCategory",
+      "requiredExpectedRevisions": [],
+      "requiredPayloadFields": ["id", "type", "name", "colorHex", "iconName"],
+      "affectedEntities": ["category"]
+    },
+    {
+      "command": "category.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.updateCategory",
+      "requiredExpectedRevisions": ["category:id"],
+      "requiredPayloadFields": ["id", "name", "colorHex", "iconName"],
+      "affectedEntities": ["category"]
+    },
+    {
+      "command": "category.archive",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteOrArchiveCategory",
+      "requiredExpectedRevisions": ["category:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["category"]
+    },
+    {
+      "command": "category.unarchive",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.unarchiveCategory",
+      "requiredExpectedRevisions": ["category:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["category"]
+    },
+    {
+      "command": "category.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteOrArchiveCategory",
+      "requiredExpectedRevisions": ["category:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["category"]
+    },
+    {
+      "command": "category.reassignAndDelete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteOrArchiveCategory",
+      "requiredExpectedRevisions": ["category:id", "category:reassignToCategoryId"],
+      "requiredPayloadFields": ["id", "reassignToCategoryId"],
+      "affectedEntities": ["transaction", "credit_purchase", "recurring_rule", "budget", "category"]
+    },
+    {
+      "command": "directTransaction.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveDirectTransaction",
+      "requiredExpectedRevisions": ["account:accountId", "category:categoryId"],
+      "requiredPayloadFields": ["id", "type", "description", "amountCents", "categoryId", "date", "accountId", "promoteDetailToCategory"],
+      "affectedEntities": ["category", "transaction"]
+    },
+    {
+      "command": "directTransaction.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveDirectTransaction",
+      "requiredExpectedRevisions": ["transaction:id", "account:accountId", "category:categoryId"],
+      "requiredPayloadFields": ["id", "type", "description", "amountCents", "categoryId", "date", "accountId", "promoteDetailToCategory"],
+      "affectedEntities": ["category", "transaction"]
+    },
+    {
+      "command": "directTransaction.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteDirectTransaction",
+      "requiredExpectedRevisions": ["transaction:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["recurring_occurrence", "transaction"]
+    },
+    {
+      "command": "transfer.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveTransfer",
+      "requiredExpectedRevisions": ["account:fromAccountId", "account:toAccountId"],
+      "requiredPayloadFields": ["id", "outTransactionId", "inTransactionId", "fromAccountId", "toAccountId", "amountCents", "date", "reallocateReservationsIfNeeded"],
+      "affectedEntities": ["transaction", "transfer", "goal_reservation_event"]
+    },
+    {
+      "command": "transfer.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveTransfer",
+      "requiredExpectedRevisions": ["transfer:id", "account:fromAccountId", "account:toAccountId"],
+      "requiredPayloadFields": ["id", "fromAccountId", "toAccountId", "amountCents", "date", "reallocateReservationsIfNeeded"],
+      "affectedEntities": ["goal_reservation_event", "transaction", "transfer"]
+    },
+    {
+      "command": "transfer.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteTransfer",
+      "requiredExpectedRevisions": ["transfer:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["goal_reservation_event", "transfer", "transaction"]
+    },
+    {
+      "command": "creditCard.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveCreditCard",
+      "requiredExpectedRevisions": ["account:accountId"],
+      "requiredPayloadFields": ["id", "accountId", "name", "closingDay", "dueDay", "colorHex"],
+      "affectedEntities": ["credit_card"]
+    },
+    {
+      "command": "creditCard.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveCreditCard",
+      "requiredExpectedRevisions": ["credit_card:id", "account:accountId"],
+      "requiredPayloadFields": ["id", "accountId", "name", "closingDay", "dueDay", "colorHex", "updateFutureUnpaidInvoices"],
+      "affectedEntities": ["credit_card", "invoice"]
+    },
+    {
+      "command": "creditCard.setArchived",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.setCreditCardArchived",
+      "requiredExpectedRevisions": ["credit_card:id"],
+      "requiredPayloadFields": ["id", "archived"],
+      "affectedEntities": ["credit_card"]
+    },
+    {
+      "command": "creditPurchase.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveCreditPurchase",
+      "requiredExpectedRevisions": ["credit_card:cardId", "category:categoryId"],
+      "requiredPayloadFields": ["id", "cardId", "categoryId", "description", "totalCents", "date", "installmentCount", "firstCycle", "historicalPaidCount", "installmentIds", "invoiceCandidates"],
+      "affectedEntities": ["category", "credit_purchase", "invoice", "credit_installment"]
+    },
+    {
+      "command": "creditPurchase.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveCreditPurchase",
+      "requiredExpectedRevisions": ["credit_purchase:id", "credit_card:cardId", "category:categoryId"],
+      "requiredPayloadFields": ["id", "cardId", "categoryId", "description", "totalCents", "date", "installmentCount", "firstCycle", "historicalPaidCount"],
+      "affectedEntities": ["category", "credit_purchase", "invoice", "credit_installment"]
+    },
+    {
+      "command": "creditPurchase.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteCreditPurchase",
+      "requiredExpectedRevisions": ["credit_purchase:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["recurring_occurrence", "credit_adjustment", "credit_installment", "credit_purchase"]
+    },
+    {
+      "command": "invoice.pay",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.payInvoice",
+      "requiredExpectedRevisions": ["invoice:invoiceId", "account:accountId"],
+      "requiredPayloadFields": ["paymentId", "cashTransactionId", "invoiceId", "accountId", "amountCents", "date"],
+      "affectedEntities": ["transaction", "invoice_payment", "invoice_allocation"]
+    },
+    {
+      "command": "invoicePayment.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteInvoicePayment",
+      "requiredExpectedRevisions": ["invoice_payment:paymentId", "invoice:invoiceId"],
+      "requiredPayloadFields": ["paymentId", "invoiceId"],
+      "affectedEntities": ["invoice_allocation", "invoice_payment", "transaction"]
+    },
+    {
+      "command": "creditAdjustment.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.addCreditAdjustment",
+      "requiredExpectedRevisions": ["credit_purchase:purchaseId", "invoice:invoiceId"],
+      "requiredPayloadFields": ["id", "purchaseId", "invoiceId", "amountCents", "date", "reason"],
+      "affectedEntities": ["credit_adjustment", "invoice_allocation"]
+    },
+    {
+      "command": "loan.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.createLoan",
+      "requiredExpectedRevisions": [],
+      "requiredPayloadFields": ["id", "lender", "name", "totalContractedCents", "date", "isPreexisting", "installments"],
+      "affectedEntities": ["transaction", "loan", "loan_installment"]
+    },
+    {
+      "command": "loanInstallment.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.updateLoanInstallment",
+      "requiredExpectedRevisions": ["loan:loanId", "loan_installment:installmentId"],
+      "requiredPayloadFields": ["loanId", "installmentId", "dueDate", "amountCents"],
+      "affectedEntities": ["loan_installment", "loan"]
+    },
+    {
+      "command": "loanInstallment.pay",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.payLoanInstallment",
+      "requiredExpectedRevisions": ["loan_installment:installmentId", "account:accountId"],
+      "requiredPayloadFields": ["paymentId", "cashTransactionId", "installmentId", "accountId", "amountCents", "date"],
+      "affectedEntities": ["transaction", "loan_payment"]
+    },
+    {
+      "command": "loanPayment.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteLoanPayment",
+      "requiredExpectedRevisions": ["loan_payment:paymentId"],
+      "requiredPayloadFields": ["paymentId"],
+      "affectedEntities": ["loan_payment", "transaction"]
+    },
+    {
+      "command": "loan.settleEarly",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.settleLoanEarlyWithDiscount",
+      "requiredExpectedRevisions": ["loan:loanId", "account:accountId"],
+      "requiredPayloadFields": ["loanId", "accountId", "actualPayCents", "date", "reason", "payments", "adjustments"],
+      "affectedEntities": ["transaction", "loan_payment", "loan_adjustment"]
+    },
+    {
+      "command": "loan.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteLoan",
+      "requiredExpectedRevisions": ["loan:loanId"],
+      "requiredPayloadFields": ["loanId"],
+      "affectedEntities": ["loan_adjustment", "loan_installment", "loan", "transaction"]
+    },
+    {
+      "command": "recurringRule.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveRecurringRule",
+      "requiredExpectedRevisions": ["category:categoryId"],
+      "requiredPayloadFields": ["id", "type", "paymentMethod", "description", "expectedAmountCents", "categoryId", "frequency", "intervalValue", "startDate", "active"],
+      "affectedEntities": ["recurring_rule"]
+    },
+    {
+      "command": "recurringRule.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveRecurringRule",
+      "requiredExpectedRevisions": ["recurring_rule:id", "category:categoryId"],
+      "requiredPayloadFields": ["id", "type", "paymentMethod", "description", "expectedAmountCents", "categoryId", "frequency", "intervalValue", "startDate", "active", "regenerateFromDate"],
+      "affectedEntities": ["recurring_rule", "recurring_occurrence"]
+    },
+    {
+      "command": "recurringRule.setActive",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.toggleRecurringRuleActive",
+      "requiredExpectedRevisions": ["recurring_rule:id"],
+      "requiredPayloadFields": ["id", "active"],
+      "affectedEntities": ["recurring_rule"]
+    },
+    {
+      "command": "recurringOccurrence.generate",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.ensureRecurringOccurrencesGenerated",
+      "requiredExpectedRevisions": ["recurring_rule:ruleId"],
+      "requiredPayloadFields": ["ruleId", "occurrences"],
+      "affectedEntities": ["recurring_occurrence"]
+    },
+    {
+      "command": "recurringOccurrence.confirm",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.confirmRecurringOccurrence",
+      "requiredExpectedRevisions": ["recurring_occurrence:occurrenceId", "recurring_rule:ruleId"],
+      "requiredPayloadFields": ["occurrenceId", "ruleId", "actualAmountCents", "actualDate"],
+      "affectedEntities": ["transaction", "credit_purchase", "invoice", "credit_installment", "recurring_occurrence"]
+    },
+    {
+      "command": "recurringOccurrence.linkExisting",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.linkOccurrenceToExisting",
+      "requiredExpectedRevisions": ["recurring_occurrence:occurrenceId"],
+      "requiredPayloadFields": ["occurrenceId", "sourceType", "sourceId"],
+      "affectedEntities": ["recurring_occurrence"]
+    },
+    {
+      "command": "recurringOccurrence.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.updateSingleOccurrence",
+      "requiredExpectedRevisions": ["recurring_occurrence:occurrenceId"],
+      "requiredPayloadFields": ["occurrenceId", "effectiveDate", "plannedAmountCents", "status"],
+      "affectedEntities": ["recurring_occurrence"]
+    },
+    {
+      "command": "budget.upsert",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveBudget",
+      "requiredExpectedRevisions": ["category:categoryId"],
+      "requiredPayloadFields": ["id", "categoryId", "yearMonth", "limitCents", "warningThresholdPercent", "exceededThresholdPercent", "repeatFollowingMonths"],
+      "affectedEntities": ["budget"]
+    },
+    {
+      "command": "budget.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteBudget",
+      "requiredExpectedRevisions": ["budget:id"],
+      "requiredPayloadFields": ["id"],
+      "affectedEntities": ["budget"]
+    },
+    {
+      "command": "goal.create",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveGoal",
+      "requiredExpectedRevisions": [],
+      "requiredPayloadFields": ["id", "name", "targetCents", "colorHex", "iconName", "state"],
+      "affectedEntities": ["goal"]
+    },
+    {
+      "command": "goal.update",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.saveGoal",
+      "requiredExpectedRevisions": ["goal:id"],
+      "requiredPayloadFields": ["id", "name", "targetCents", "colorHex", "iconName", "state"],
+      "affectedEntities": ["goal"]
+    },
+    {
+      "command": "goal.reserve",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.reserveToGoal",
+      "requiredExpectedRevisions": ["goal:goalId", "account:accountId"],
+      "requiredPayloadFields": ["eventId", "goalId", "accountId", "amountCents", "date"],
+      "affectedEntities": ["goal_reservation_event"]
+    },
+    {
+      "command": "goal.release",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.releaseFromGoal",
+      "requiredExpectedRevisions": ["goal:goalId", "account:accountId"],
+      "requiredPayloadFields": ["eventId", "goalId", "accountId", "amountCents", "date"],
+      "affectedEntities": ["goal_reservation_event"]
+    },
+    {
+      "command": "reminderPreference.upsert",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.updateReminderPreference",
+      "requiredExpectedRevisions": [],
+      "requiredPayloadFields": ["id", "type", "enabled", "daysBefore", "preferredHour", "preferredMinute"],
+      "affectedEntities": ["reminder_preference"]
+    }
+  ]
+}

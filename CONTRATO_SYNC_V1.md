@@ -1,0 +1,57 @@
+# Contrato comum — Sincronização LAN v1
+
+Normativo para `app-financas-web` e `app-financas-android`. 09/12/2026. Versão de protocolo 1, independente de schemaVersion. Copiar este mesmo documento para ambos e versionar OpenAPI/fixtures em conjunto. Os nomes de tipos de negócio devem ser derivados do Android real e registrados no inventário de paridade; não inventar um segundo modelo financeiro.
+
+## Princípios
+- Android offline-first: Room é fonte de leitura e escrita local. Servidor é autoridade de commits compartilhados, não de dados locais ainda pendentes. Web escreve no servidor. Sincronização eventual, sem promessa de tempo real quando app fechado. Sem conexão WAN ou Drive para sync.
+- Identidade: UUID para registro, dispositivo, operação, dataset e epoch; se IDs atuais não forem UUID, migrar por mapeamento persistente e único preservando FKs e IDs históricos, sem recriar registros. Um dataset por proprietário. Revisões por entidade/agregado atribuídas pelo servidor; nunca por relógio do celular.
+- Sincronizar fatos persistidos e vínculos (contas, categorias, transações, transferências, cartões, compras, parcelas, faturas persistidas, pagamentos/alocações, ajustes, empréstimos, recorrências, ocorrências, orçamento, metas/eventos e configurações financeiras necessárias). Inventário real define nomes e campos. Não sincronizar caches, relatórios calculados, sessão, biometria, senha, preferências de UI, arquivos temporários ou status de backup.
+- Representação JSON: UUID em string; datas financeiras YYYY-MM-DD; competência YYYY-MM; timestamps UTC RFC3339; dinheiro string decimal inteira assinada, dentro de MAX_CENTS; revisões e cursores como strings decimais ou opacas conforme OpenAPI; enums e nulabilidade idênticos ao inventário. Sem float para dinheiro. Validar versão e payload antes de alterar.
+
+## Endpoints /api/v1
+| Método e rota | Semântica |
+|---|---|
+| GET /health | Resposta mínima service=financas, protocolVersion=1; sem dados privados |
+| POST /devices/pair | código temporário, deviceId, name, protocolVersion; devolve token, datasetId, epoch, schemaVersion |
+| POST /sync/bootstrap | requer modo explícito seed ou join, datasetId, epoch, operationId; seed recebe snapshot validado; join lê snapshot remoto consistente e cursor |
+| POST /sync/push | lote de comandos autenticados; operação por operação atômica, resultados individualizados |
+| GET /sync/pull?cursor=...&limit=... | commits após cursor, agrupados atomicamente, nextCursor, hasMore, datasetId, epoch |
+| GET /sync/operations/{operationId} | resultado persistido para resolver resposta perdida |
+| GET /sync/status | versões, identidade dataset/epoch, cursor atual; sem segredos |
+
+Todos exceto health/pair requerem token de dispositivo em Authorization Bearer; sessão web separada. TLS obrigatório. API sem redirecionamento para outra origem. Erros estruturados `{code,message,details,requestId}`; 401/403 auth, 409 dataset/epoch/conflito quando aplicável, 422 dados inválidos, 413 tamanho, 429 limite, 503 indisponibilidade. Resposta de push válida usa HTTP 200 com status por operação. Timeout/5xx não implica falha de commit. O cliente reutiliza mesmo operationId e payload no retry; servidor rejeita reutilização com payload distinto.
+
+## Comandos e commits
+Não enviar patches arbitrários de saldo ou tabelas isoladas. Comandos de negócio versionados incluem criação/edição/arquivamento, transferência, pagamento, estorno, quitação, confirmação de ocorrência etc. O catálogo de comandos e DTOs é gerado a partir de FinanceRepository e acordado antes da implementação Android. Cada comando inclui IDs estáveis para fatos novos (ou mapeamento canônico explícito), dependências e revisões esperadas de todo agregado afetado. Valores calculados pelo servidor devem coincidir com engines Android; se divergirem, conflito explícito, não ajuste silencioso.
+
+Exemplo ilustrativo (nomes de negócio a fixar no catálogo):
+```json
+{"protocolVersion":1,"datasetId":"uuid","epoch":"uuid","deviceId":"uuid","operations":[{"operationId":"uuid","commandVersion":1,"command":"directTransaction.create","dependsOn":[],"expectedRevisions":[{"type":"account","id":"uuid","revision":"7"}],"payload":{"id":"uuid","amountCents":"1250","date":"2026-12-09"}}]}
+```
+Resposta por operação: `operationId`, `status` (`applied`, `conflict`, `rejected`, `dependency_failed`), `commitCursor` quando aplicada, mudanças canônicas ou referências, erro estruturado, estado atual/revisões relevantes quando conflito. Repetição retorna resultado persistido original (opcional indicador duplicate). IDs do exemplo são placeholders; payload real exige campos definidos no catálogo. Operações dependentes de uma criação usam IDs estáveis e referência explícita à revisão produzida pela operação predecessora, resolvida no servidor; não adivinhar revisão. Enviar em ordem causal, não executar se dependência falhou. Operações não relacionadas podem continuar.
+
+Cada commit contém `cursor`, `operationId`, lista `changes` com `type,id,revision,deleted,data` (data completa para upsert, nula para tombstone). Commits incluem todos os registros alterados pela operação, inclusive efeitos colaterais. Web gera commits da mesma forma. Tombstones impedem ressurreição. Sequência global monotônica por dataset, alocada sob lock transacional de contador, sem buracos de commits invisíveis fora de ordem. Pull ordenado com cursor exclusivo, páginas de commits completos; resposta nunca divide uma transferência/pagamento. Snapshot consistente com cursor obtido no mesmo estado transacional. Não podar journal/tombstones na v1; monitorar tamanho. Cursor inválido/epoch diferente exige reconciliação, nunca reset silencioso.
+
+## Bootstrap inicial
+1. Usuário configura URL e pareia. Verifica identidade, versões e situação do servidor. Backup criptografado antes de qualquer merge/substituição.
+2. Servidor vazio + Android com dados: seed snapshot consistente, validado integralmente e commit atômico, idempotente; servidor marca inicializado mesmo para dataset vazio. Seed não pode sobrescrever servidor inicializado. Bloquear brevemente mutações locais durante captura/ack ou rastrear geração e preservar operações posteriores. Não perder edições feitas durante bootstrap.
+3. Servidor inicializado + Android vazio: join snapshot e cursor em transação local. Não inserir categorias default duplicadas; distinguir seeds locais de dados do usuário.
+4. Ambos com dados: proibir merge automático; oferecer manter dados locais sem parear, restaurar backup antes de substituir explicitamente com servidor, ou procedimento administrativo de exportação e reconciliação. Nenhuma ação padrão destrutiva.
+5. Resposta perdida após seed: consultar operationId/status, repetir mesma operação, verificar dataset/epoch antes de avançar. Se snapshot grande, aplicar limites documentados e staging seguro ou rejeitar claramente; nunca upload parcial aplicado.
+
+## Ciclo de sincronização Android
+- Uma execução por dataset com Mutex/unique work; checar rede autorizada e servidor autenticado. Receber commits desde último cursor, atualizar shadow canônico e metadados, preservar overlay de comandos pendentes. Detectar conflito de revisões antes de reaplicar pendências; não atualizar base esperada silenciosamente. Se comando já consta no journal, reconciliar ack. Depois push dos comandos válidos em ordem causal e pull até alcançar cursor observado, com orçamento de tempo/páginas. Novo trabalho somente quando elegível.
+- Manter base canônica local (shadow ou armazenamento equivalente), projeção Room visível e outbox transacional. Reaplicar pendências sobre base confirmada com engines/repositório; não sobrescrever edições offline. Se conflito, manter intenção original, isolar dependências e expor estado atual versus edição local. Evitar mostrar números inconsistentes como se confirmados; sinalizar pendência/conflito. Aplicação de commit + avanço de cursor + reconciliação de outbox numa mesma transação Room. Falha interrompe sem avançar cursor. Nunca criar outbox a partir de alterações remotas.
+- Outbox persistida na mesma transação da mutação local: operationId, comando versionado, payload imutável, expectedRevisions, dependências, estado, tentativas, erro. Estado `pending/in_flight/acknowledged/conflict/rejected`; após crash, reenviar in_flight com mesmo ID. Não descartar pendências por falha de rede ou reboot. Manter ack até commit correspondente aplicado. Rejeição exige ação explícita, não retry infinito.
+- Servidor valida e aplica cada comando com revisão e integridade referencial, lock dos agregados/dataset, journal e registro idempotente em uma transação. Conflito/rejeição não altera dados financeiros; resultado estável persistido. Não executar comando de novo se ack se perdeu.
+
+## Conflitos
+Sem last-write-wins por timestamp. Edições concorrentes do mesmo agregado, edição versus exclusão, pagamento/estorno simultâneo e confirmação duplicada de recorrência devem ser detectados. Alterações independentes podem ser aceitas quando invariantes permitem. Interface mostra campos, versão do servidor e intenção local, impacto e dependências. Opções: aceitar servidor (descartar pendência só após confirmação e revisar dependentes), reaplicar intenção como novo comando com revisão atual após validação, ou editar manualmente. Para dados financeiros complexos, jamais forçar overwrite; usar comandos semânticos e recalcular. Conflitos detectados no Android podem ser reportados por endpoint autenticado de metadados mínimos para aparecer na web; resolução que descarta overlay ocorre no Android. Não sincronizar segredos nem duplicar a pendência na web.
+
+## Rede, segurança e restore
+Servidor privado, URL HTTPS configurável, certificado validado, token armazenado com proteção Android Keystore. Autorizar rede doméstica explicitamente no Android; Wi-Fi não é prova de rede confiável. Vincular DNS e sockets à rede autorizada e não fazer fallback celular. Se rede não puder ser identificada com segurança, exigir conexão manual ou ação explícita conforme especificação Android. Não usar SSID como autenticação. Backoff limitado na rede autorizada apenas. Fora dela, não resolver hostname, sondar ou enviar dados. Sem discovery público. Não seguir redirects. Health sem credenciais, depois status autenticado; diferenciar indisponibilidade, certificado, credenciais e incompatibilidade.
+
+Backup/Drive não é mecanismo concorrente de sincronização. Restore autoritativo do servidor cria epoch novo; Android bloqueia sync, preserva pendências e exige rejoin explícito após backup. Restore local de backup enquanto pareado exige desvincular/pausar e confirmar reconciliação; não gerar deleções remotas implícitas nem restaurar token/cursor antigo. Revogação não apaga dados locais. Mudança de URL/dataset requer verificação explícita; nunca enviar token antigo a outra origem.
+
+## Testes mínimos compartilhados
+Seed/reseed, join, servidor e cliente com dados, edição em ambas as direções, transferências e pagamentos atômicos, repetição após timeout/commit, reboot, falha durante pull, paginação, dependências offline, concorrência, delete vs edit, confirmação duplicada, IDs/FKs, epoch alterado, token revogado, schema incompatível, TLS inválido, Wi-Fi diferente, celular, ausência de servidor, restauração, valores monetários extremos e paridade dos relatórios. Fixtures com resultados esperados em centavos; cenários multi-dispositivo. Versionar OpenAPI e rodar contrato em CI de ambos.
