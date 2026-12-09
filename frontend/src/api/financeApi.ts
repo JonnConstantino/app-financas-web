@@ -331,6 +331,11 @@ export interface LoanSummaryItem {
   installments: LoanInstallmentItem[];
 }
 
+export type RecurringFrequency = "WEEKLY" | "MONTHLY" | "YEARLY" | "CUSTOM_DAYS";
+export type RecurringScheduleMode = "FIXED_DAY" | "NTH_BUSINESS_DAY" | "LAST_BUSINESS_DAY";
+export type BusinessDayAdjustment = "NONE" | "NEXT_BUSINESS_DAY" | "PREVIOUS_BUSINESS_DAY";
+export type HolidayCalendar = "BR_NATIONAL" | "BR_BANKING" | "NONE";
+
 export interface RecurringRuleItem {
   id: string;
   revision: string;
@@ -342,12 +347,25 @@ export interface RecurringRuleItem {
   detail: string | null;
   accountId: string | null;
   cardId: string | null;
-  frequency: "WEEKLY" | "BIWEEKLY" | "MONTHLY" | "YEARLY";
+  frequency: RecurringFrequency;
   intervalValue: number;
   startDate: string;
   endDate: string | null;
   active: boolean;
   note: string | null;
+  scheduleMode: RecurringScheduleMode;
+  businessDayAdjustment: BusinessDayAdjustment;
+  businessDayIndex: number | null;
+  holidayCalendar: HolidayCalendar;
+}
+
+export interface RecurringRulesResponse {
+  asOfDate: string;
+  horizonMonths: number;
+  horizonEndDate: string;
+  generatedCount: number;
+  rules: RecurringRuleItem[];
+  occurrences: RecurringOccurrenceItem[];
 }
 
 export interface RecurringOccurrenceItem {
@@ -659,10 +677,18 @@ export const financeApi = {
 
   listLoans: () => apiFetch<{ items: LoanSummaryItem[] }>("/api/v1/loans"),
 
-  listRecurringRules: () =>
-    apiFetch<{ rules: RecurringRuleItem[]; occurrences: RecurringOccurrenceItem[] }>(
-      "/api/v1/recurring-rules",
-    ),
+  listRecurringRules: () => apiFetch<RecurringRulesResponse>("/api/v1/recurring-rules"),
+
+  ensureRecurringHorizon: (horizonMonths = 12) =>
+    apiFetch<{
+      asOfDate: string;
+      horizonMonths: number;
+      horizonEndDate: string;
+      generatedCount: number;
+      currentCursor: string;
+    }>(`/api/v1/recurring-rules/ensure-horizon${buildQuery({ horizonMonths })}`, {
+      method: "POST",
+    }),
 
   getPlanningBudgets: (yearMonth: string) =>
     apiFetch<{ yearMonth: string; items: BudgetSummaryItem[] }>(

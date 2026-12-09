@@ -17,6 +17,7 @@ from app.api.deps import (
     require_web_session_with_csrf,
 )
 from app.application.command_executor import execute_operation
+from app.application.command_handlers import _recurring_rule_record_to_domain
 from app.application.dataset_service import ensure_dataset_state
 from app.application.snapshot_mapper import (
     fmt_time,
@@ -28,7 +29,13 @@ from app.application.sync_service import list_reported_conflicts
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.security import utc_now
-from app.domain.dates import DateRange, YearMonth, previous_equivalent_range, resolve_period
+from app.domain.dates import (
+    DateRange,
+    YearMonth,
+    previous_equivalent_range,
+    resolve_period,
+    rolling_horizon_end,
+)
 from app.domain.enums import FinancialMode, PeriodPreset
 from app.domain.finance.account_balance_engine import AccountBalanceEngine
 from app.domain.finance.credit_card_engine import CreditCardEngine
@@ -517,6 +524,98 @@ def settle_loan_early_web(
     )
 
 
+@router.post("/recurring-rules")
+def create_recurring_rule_web(
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    payload = dict(body.payload)
+    payload.setdefault("id", str(uuid.uuid4()))
+    return _execute_web_command(
+        db, settings, request,
+        command="recurringRule.create",
+        payload=payload,
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.put("/recurring-rules/{rule_id}")
+def update_recurring_rule_web(
+    rule_id: str,
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    return _execute_web_command(
+        db, settings, request,
+        command="recurringRule.update",
+        payload={**body.payload, "id": rule_id},
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.delete("/recurring-rules/{rule_id}")
+def delete_recurring_rule_web(
+    rule_id: str,
+    request: Request,
+    expected_revision: str = Query(..., alias="expectedRevision"),
+    mode: str = Query(default="KEEP_HISTORY"),
+    confirm_delete_history: bool = Query(default=False, alias="confirmDeleteHistory"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    return _execute_web_command(
+        db, settings, request,
+        command="recurringRule.delete",
+        payload={
+            "id": rule_id,
+            "mode": mode,
+            "confirmDeleteHistory": confirm_delete_history,
+        },
+        expected_revisions=[{"type": "recurring_rule", "id": rule_id, "revision": expected_revision}],
+        operation_id=None,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.post("/recurring-rules/ensure-horizon")
+def ensure_recurring_horizon_web(
+    request: Request,
+    horizonMonths: int = Query(default=PlanningEngine.DEFAULT_HORIZON_MONTHS, ge=1, le=36),
+    asOfDate: date | None = Query(default=None),
+    auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    owner, _session = auth
+    today = _owner_today(owner, asOfDate)
+    request_id = getattr(request.state, "request_id", "req_unknown")
+    generated = _ensure_rolling_recurring_horizon(
+        db, settings, today=today, request_id=request_id, horizon_months=horizonMonths
+    )
+    state = ensure_dataset_state(db, settings)
+    return {
+        "asOfDate": today.isoformat(),
+        "horizonMonths": horizonMonths,
+        "horizonEndDate": rolling_horizon_end(today, horizonMonths).isoformat(),
+        "generatedCount": generated,
+        "currentCursor": str(state.current_cursor),
+    }
+
+
 @router.post("/recurring-occurrences/{occurrence_id}/confirm")
 def confirm_occurrence_web(
     occurrence_id: str,
@@ -530,6 +629,26 @@ def confirm_occurrence_web(
     return _execute_web_command(
         db, settings, request,
         command="recurringOccurrence.confirm",
+        payload={**body.payload, "occurrenceId": occurrence_id},
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.post("/recurring-occurrences/{occurrence_id}/revert")
+def revert_occurrence_web(
+    occurrence_id: str,
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    return _execute_web_command(
+        db, settings, request,
+        command="recurringOccurrence.revert",
         payload={**body.payload, "occurrenceId": occurrence_id},
         expected_revisions=[r.model_dump() for r in body.expectedRevisions],
         operation_id=body.operationId,
@@ -1493,17 +1612,90 @@ def list_loans_web(
     }
 
 
+def _ensure_rolling_recurring_horizon(
+    db: Session,
+    settings: Settings,
+    *,
+    today: date,
+    request_id: str,
+    horizon_months: int = PlanningEngine.DEFAULT_HORIZON_MONTHS,
+) -> int:
+    active_rules = db.scalars(
+        select(RecurringRuleRecord).where(RecurringRuleRecord.active.is_(True))
+    ).all()
+    if not active_rules:
+        return 0
+
+    existing_by_rule: dict[str, set[date]] = {}
+    for row in db.execute(
+        select(RecurringOccurrenceRecord.rule_id, RecurringOccurrenceRecord.planned_date)
+    ).all():
+        existing_by_rule.setdefault(row[0], set()).add(row[1])
+
+    total_created = 0
+    for rule in active_rules:
+        dom_rule = _recurring_rule_record_to_domain(rule)
+        horizon_end = PlanningEngine.compute_generation_horizon_end(dom_rule, today, horizon_months)
+        pairs = PlanningEngine.generate_planned_occurrences_in_range(
+            dom_rule,
+            dom_rule.start_date,
+            horizon_end,
+            max_occurrences=PlanningEngine.MAX_MATERIALIZED_OCCURRENCES,
+        )
+        existing_dates = existing_by_rule.get(rule.id, set())
+        if any(planned_dt not in existing_dates for planned_dt, _eff in pairs):
+            res = execute_operation(
+                db,
+                settings,
+                operation_id=str(uuid.uuid4()),
+                command="recurringOccurrence.generate",
+                command_version=1,
+                depends_on=[],
+                expected_revisions=[],
+                payload={"ruleId": rule.id, "horizonMonths": horizon_months},
+                device_id=None,
+                dataset_id=None,
+                epoch=None,
+                request_id=request_id,
+                today_override=today,
+            )
+            if res.get("status") == "applied":
+                total_created += len(res.get("changes", []))
+    return total_created
+
+
 @router.get("/recurring-rules")
 def list_recurring_rules_web(
-    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session),
+    request: Request,
+    ensureHorizon: bool = Query(default=True),
+    horizonMonths: int = Query(default=PlanningEngine.DEFAULT_HORIZON_MONTHS, ge=1, le=36),
+    asOfDate: date | None = Query(default=None),
+    auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> dict[str, Any]:
+    owner, _session = auth
+    today = _owner_today(owner, asOfDate)
+    generated_count = 0
+    if ensureHorizon:
+        request_id = getattr(request.state, "request_id", "req_unknown")
+        generated_count = _ensure_rolling_recurring_horizon(
+            db, settings, today=today, request_id=request_id, horizon_months=horizonMonths
+        )
     state = ensure_dataset_state(db, settings)
     revs = _revisions_map(db, state.dataset_id)
     rules = db.scalars(select(RecurringRuleRecord).order_by(RecurringRuleRecord.created_at.desc())).all()
-    occs = db.scalars(select(RecurringOccurrenceRecord).order_by(RecurringOccurrenceRecord.effective_date.asc())).all()
+    occs = db.scalars(
+        select(RecurringOccurrenceRecord).order_by(
+            RecurringOccurrenceRecord.effective_date.asc(),
+            RecurringOccurrenceRecord.planned_date.asc(),
+        )
+    ).all()
     return {
+        "asOfDate": today.isoformat(),
+        "horizonMonths": horizonMonths,
+        "horizonEndDate": rolling_horizon_end(today, horizonMonths).isoformat(),
+        "generatedCount": generated_count,
         "rules": [
             {**serialize_entity("recurring_rule", r), "revision": revs.get(("recurring_rule", r.id), "1")}
             for r in rules

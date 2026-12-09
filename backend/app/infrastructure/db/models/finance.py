@@ -382,6 +382,10 @@ class RecurringRuleRecord(Base):
         Index("ix_recurring_rules_active", "active"),
         CheckConstraint("expected_amount_cents BETWEEN 1 AND 99999999999", name="expected_amount_bounds"),
         CheckConstraint("interval_value >= 1", name="interval_positive"),
+        CheckConstraint(
+            "business_day_index IS NULL OR (business_day_index BETWEEN 1 AND 23)",
+            name="business_day_index_range",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -403,6 +407,14 @@ class RecurringRuleRecord(Base):
     end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    schedule_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="FIXED_DAY", server_default="FIXED_DAY")
+    business_day_adjustment: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="NONE", server_default="NONE"
+    )
+    business_day_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    holiday_calendar: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="BR_NATIONAL", server_default="BR_NATIONAL"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

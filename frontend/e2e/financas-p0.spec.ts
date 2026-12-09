@@ -106,15 +106,13 @@ test.describe("Finanças Web P0 — Fluxo completo end-to-end contra API + Postg
     await page.getByRole("button", { name: "Quitar empréstimo" }).click();
     await expect(page.getByText("Quitado")).toBeVisible();
 
-    // 7. Recorrência + gerar ocorrências + confirmar
+    // 7. Recorrência + geração automática no horizonte de 12 meses + confirmar
     await page.getByRole("link", { name: "Recorrências" }).click();
     await page.getByRole("button", { name: "Nova recorrência" }).click();
     await page.getByLabel("Descrição").fill("Internet Fibra");
     await page.getByLabel("Valor previsto (R$)").fill("100,00");
     await page.getByRole("button", { name: "Salvar recorrência" }).click();
-    await page.getByRole("tab", { name: /Regras/i }).click();
-    await page.getByRole("button", { name: "Gerar próximas 3" }).click();
-    await page.getByRole("tab", { name: /Ocorrências/i }).click();
+    await expect(page.getByRole("button", { name: "Confirmar" }).first()).toBeVisible();
     await page.getByRole("button", { name: "Confirmar" }).first().click();
     await page.getByRole("button", { name: "Confirmar e lançar" }).click();
     await expect(page.getByText("Confirmada")).toBeVisible();

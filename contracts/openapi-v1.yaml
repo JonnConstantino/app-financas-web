@@ -1323,10 +1323,106 @@ paths:
       tags: [Finance]
       security:
         - WebSessionCookie: []
-      summary: Lista regras recorrentes e ocorrências com revisões
+      summary: Lista regras recorrentes e ocorrências com revisões (renova horizonte móvel de 12 meses automaticamente)
+      parameters:
+        - name: ensureHorizon
+          in: query
+          schema: { type: boolean, default: true }
+        - name: horizonMonths
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 36, default: 12 }
+        - name: asOfDate
+          in: query
+          schema: { type: string, format: date }
       responses:
         "200":
-          description: Regras e ocorrências
+          description: Regras, ocorrências e metadados do horizonte móvel
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Cria regra recorrente e gera automaticamente ocorrências no horizonte móvel
+      responses:
+        "200":
+          description: Regra e ocorrências criadas em commit único
+
+  /recurring-rules/{ruleId}:
+    put:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Edita regra recorrente e sincroniza ocorrências pendentes preservando confirmadas
+      parameters:
+        - name: ruleId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Regra e ocorrências pendentes atualizadas
+    delete:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Exclui regra recorrente (KEEP_HISTORY padrão ou DELETE_ALL_HISTORY com confirmação explícita)
+      parameters:
+        - name: ruleId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: expectedRevision
+          in: query
+          required: true
+          schema: { type: string }
+        - name: mode
+          in: query
+          schema: { type: string, enum: [KEEP_HISTORY, DELETE_ALL_HISTORY], default: KEEP_HISTORY }
+        - name: confirmDeleteHistory
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Regra excluída com tombstones no journal
+
+  /recurring-rules/ensure-horizon:
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Renova idempotentemente o horizonte móvel de ocorrências para todas as regras ativas
+      responses:
+        "200":
+          description: Resultado da renovação do horizonte
+
+  /recurring-occurrences/{occurrenceId}/confirm:
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Confirma ocorrência recorrente atomicamente gerando transação ou compra no cartão
+      parameters:
+        - name: occurrenceId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Ocorrência confirmada
+
+  /recurring-occurrences/{occurrenceId}/revert:
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Reverte confirmação de ocorrência para PLANNED removendo atomicamente o lançamento financeiro vinculado
+      parameters:
+        - name: occurrenceId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Ocorrência revertida para PLANNED
 
   /reminders/evaluate:
     get:

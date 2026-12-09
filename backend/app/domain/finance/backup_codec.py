@@ -17,12 +17,15 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from app.domain.dates import YearMonth
 from app.domain.enums import (
     AccountType,
+    BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
     GoalState,
+    HolidayCalendar,
     OccurrenceStatus,
     RecurringFrequency,
     RecurringPaymentMethod,
+    RecurringScheduleMode,
     ReminderType,
     TransactionType,
 )
@@ -317,6 +320,9 @@ def validate_snapshot_integrity(snapshot: FinanceSnapshot) -> None:
         else:
             if rule.card_id is None or rule.card_id not in card_ids:
                 raise ValueError(f"Cartão inexistente na recorrência '{rule.id}'.")
+        if rule.schedule_mode == RecurringScheduleMode.NTH_BUSINESS_DAY:
+            if rule.business_day_index is None or not (1 <= rule.business_day_index <= 23):
+                raise ValueError(f"Índice de dia útil inválido na recorrência '{rule.id}'.")
 
     occ_keys: set[tuple[str, date]] = set()
     for occ in snapshot.recurring_occurrences:
@@ -598,6 +604,10 @@ def snapshot_to_backup_payload_v1(snapshot: FinanceSnapshot) -> dict[str, Any]:
                 "endDate": r.end_date.isoformat() if r.end_date else None,
                 "active": r.active,
                 "note": r.note,
+                "scheduleMode": r.schedule_mode.value,
+                "businessDayAdjustment": r.business_day_adjustment.value,
+                "businessDayIndex": r.business_day_index,
+                "holidayCalendar": r.holiday_calendar.value,
                 "createdAt": _to_epoch_millis(r.created_at),
                 "updatedAt": _to_epoch_millis(r.updated_at),
             }
@@ -946,6 +956,12 @@ def backup_payload_v1_to_snapshot(payload: dict[str, Any]) -> FinanceSnapshot:
                 note=x.get("note"),
                 created_at=_parse_ts(x["createdAt"]),
                 updated_at=_parse_ts(x["updatedAt"]),
+                schedule_mode=RecurringScheduleMode(x.get("scheduleMode") or RecurringScheduleMode.FIXED_DAY.value),
+                business_day_adjustment=BusinessDayAdjustment(
+                    x.get("businessDayAdjustment") or BusinessDayAdjustment.NONE.value
+                ),
+                business_day_index=int(x["businessDayIndex"]) if x.get("businessDayIndex") is not None else None,
+                holiday_calendar=HolidayCalendar(x.get("holidayCalendar") or HolidayCalendar.BR_NATIONAL.value),
             )
             for x in payload.get("recurringRules", [])
         ),

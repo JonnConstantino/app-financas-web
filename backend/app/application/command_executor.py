@@ -363,6 +363,7 @@ def execute_operation(
             payload=payload,
             today=eff_today,
             now=now,
+            is_device_push=device_id is not None,
         )
 
         # Anti-resurrection check for any upserted entity that already has a tombstone

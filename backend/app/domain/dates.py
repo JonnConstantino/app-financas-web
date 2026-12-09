@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import calendar
+from functools import lru_cache
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from app.domain.enums import PeriodPreset
+from app.domain.enums import BusinessDayAdjustment, HolidayCalendar, PeriodPreset
 
 _YEAR_MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 
@@ -162,3 +163,117 @@ def previous_equivalent_range(preset: PeriodPreset, current: DateRange) -> DateR
     prev_end = current.start - timedelta(days=1)
     prev_start = prev_end - timedelta(days=days - 1)
     return DateRange(prev_start, prev_end)
+
+
+def easter_sunday(year: int) -> date:
+    """Gregorian Easter Sunday (Meeus/Jones/Butcher integer algorithm, exact for all Gregorian years)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+@lru_cache(maxsize=256)
+def brazilian_holidays_for_year(
+    year: int,
+    calendar_kind: HolidayCalendar = HolidayCalendar.BR_NATIONAL,
+) -> frozenset[date]:
+    """
+    Deterministic Brazilian holiday set for `year`:
+    - NONE: empty set (only weekends are non-business days).
+    - BR_NATIONAL: Federal national holidays (Lei 662/1949, Lei 6.802/1980, Lei 14.759/2023)
+      including Good Friday (Sexta-feira Santa) and Consciência Negra (from 2024 onward).
+    - BR_BANKING: BR_NATIONAL + FEBRABAN bank holidays (Carnaval Mon/Tue + Corpus Christi).
+    """
+    if calendar_kind == HolidayCalendar.NONE:
+        return frozenset()
+
+    easter = easter_sunday(year)
+    holidays: set[date] = {
+        date(year, 1, 1),   # Confraternização Universal
+        date(year, 4, 21),  # Tiradentes
+        date(year, 5, 1),   # Dia do Trabalho
+        date(year, 9, 7),   # Independência do Brasil
+        date(year, 10, 12), # Nossa Senhora Aparecida
+        date(year, 11, 2),  # Finados
+        date(year, 11, 15), # Proclamação da República
+        date(year, 12, 25), # Natal
+        easter - timedelta(days=2),  # Sexta-feira Santa (Paixão de Cristo)
+    }
+    if year >= 2024:
+        holidays.add(date(year, 11, 20))  # Dia Nacional de Zumbi e da Consciência Negra
+
+    if calendar_kind == HolidayCalendar.BR_BANKING:
+        holidays.add(easter - timedelta(days=48))  # Carnaval (segunda)
+        holidays.add(easter - timedelta(days=47))  # Carnaval (terça)
+        holidays.add(easter + timedelta(days=60))  # Corpus Christi
+
+    return frozenset(holidays)
+
+
+def is_business_day(d: date, calendar_kind: HolidayCalendar = HolidayCalendar.BR_NATIONAL) -> bool:
+    if d.weekday() >= 5:  # Saturday (5) or Sunday (6)
+        return False
+    return d not in brazilian_holidays_for_year(d.year, calendar_kind)
+
+
+def adjust_business_day(
+    d: date,
+    adjustment: BusinessDayAdjustment,
+    calendar_kind: HolidayCalendar = HolidayCalendar.BR_NATIONAL,
+) -> date:
+    if adjustment == BusinessDayAdjustment.NONE:
+        return d
+    step = 1 if adjustment == BusinessDayAdjustment.NEXT_BUSINESS_DAY else -1
+    cur = d
+    while not is_business_day(cur, calendar_kind):
+        cur += timedelta(days=step)
+    return cur
+
+
+def nth_business_day_of_month(
+    ym: YearMonth,
+    n: int,
+    calendar_kind: HolidayCalendar = HolidayCalendar.BR_NATIONAL,
+) -> date:
+    """Returns the n-th business day (1-indexed) of `ym`, clamped to the last business day of the month."""
+    safe_n = max(1, n)
+    business_days: list[date] = []
+    for day_num in range(1, ym.length_of_month() + 1):
+        candidate = ym.at_day(day_num)
+        if is_business_day(candidate, calendar_kind):
+            business_days.append(candidate)
+            if len(business_days) == safe_n:
+                return candidate
+    if not business_days:
+        return ym.at_end_of_month()
+    return business_days[-1]
+
+
+def last_business_day_of_month(
+    ym: YearMonth,
+    calendar_kind: HolidayCalendar = HolidayCalendar.BR_NATIONAL,
+) -> date:
+    """Returns the last business day of `ym`."""
+    for day_num in range(ym.length_of_month(), 0, -1):
+        candidate = ym.at_day(day_num)
+        if is_business_day(candidate, calendar_kind):
+            return candidate
+    return ym.at_end_of_month()
+
+
+def rolling_horizon_end(today: date, horizon_months: int = 12) -> date:
+    """Computes the inclusive end date for a rolling planning horizon of `horizon_months` future months."""
+    safe_months = max(1, min(horizon_months, 36))
+    return YearMonth.from_date(today).plus_months(safe_months).at_end_of_month()

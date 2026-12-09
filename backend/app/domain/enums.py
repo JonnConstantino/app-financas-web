@@ -50,6 +50,24 @@ class RecurringFrequency(StrEnum):
     CUSTOM_DAYS = "CUSTOM_DAYS"
 
 
+class RecurringScheduleMode(StrEnum):
+    FIXED_DAY = "FIXED_DAY"
+    NTH_BUSINESS_DAY = "NTH_BUSINESS_DAY"
+    LAST_BUSINESS_DAY = "LAST_BUSINESS_DAY"
+
+
+class BusinessDayAdjustment(StrEnum):
+    NONE = "NONE"
+    NEXT_BUSINESS_DAY = "NEXT_BUSINESS_DAY"
+    PREVIOUS_BUSINESS_DAY = "PREVIOUS_BUSINESS_DAY"
+
+
+class HolidayCalendar(StrEnum):
+    BR_NATIONAL = "BR_NATIONAL"
+    BR_BANKING = "BR_BANKING"
+    NONE = "NONE"
+
+
 class RecurringPaymentMethod(StrEnum):
     ACCOUNT = "ACCOUNT"
     CREDIT_CARD = "CREDIT_CARD"

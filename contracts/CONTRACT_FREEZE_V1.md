@@ -22,3 +22,6 @@
    - Todos os endpoints `/api/v1` (web e sync) seguem estritamente `CONTRATO_SYNC_V1.md`: dinheiro como string decimal inteira assinada, datas `YYYY-MM-DD`, competências `YYYY-MM`, timestamps UTC RFC3339 e revisões/cursores como strings decimais.
 5. **Restore autoritativo e cursor:**
    - Conforme `CONTRATO_SYNC_V1.md`, `POST /api/v1/backup/restore` gera um novo `epoch` e reinicia o journal do novo epoch em `currentCursor = "0"`. Dispositivos com o `epoch` anterior recebem `409 EPOCH_MISMATCH` até realizarem `join` explícito (ou revogação opcional imediata via `revokeAllDevices=true`).
+6. **Extensões aditivas e retrocompatíveis do módulo de Recorrências (Protocolo v1, 2026-12-10):**
+   - Novos comandos semânticos adicionados ao catálogo v1 (`commandVersion = 1`): `recurringRule.delete` (`KEEP_HISTORY` | `DELETE_ALL_HISTORY`) e `recurringOccurrence.revert` (`REALIZED` → `PLANNED` com estorno atômico).
+   - Novos atributos opcionais em `recurring_rule` com valores padrão retrocompatíveis com Android v1 (`scheduleMode = "FIXED_DAY"`, `businessDayAdjustment = "NONE"`, `businessDayIndex = null`, `holidayCalendar = "BR_NATIONAL"`). Clientes Android v1 continuam aceitos sem alteração obrigatória imediata e recebem o `effectiveDate` já ajustado nos commits de `recurring_occurrence`. Detalhes completos em `RECURRENCE_FIX_REPORT.md`.

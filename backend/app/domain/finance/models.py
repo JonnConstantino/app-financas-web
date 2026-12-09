@@ -6,12 +6,15 @@ from datetime import date, datetime, time
 from app.domain.dates import YearMonth
 from app.domain.enums import (
     AccountType,
+    BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
     GoalState,
+    HolidayCalendar,
     OccurrenceStatus,
     RecurringFrequency,
     RecurringPaymentMethod,
+    RecurringScheduleMode,
     ReminderType,
     TransactionType,
 )
@@ -245,6 +248,10 @@ class RecurringRule:
     note: str | None
     created_at: datetime
     updated_at: datetime
+    schedule_mode: RecurringScheduleMode = RecurringScheduleMode.FIXED_DAY
+    business_day_adjustment: BusinessDayAdjustment = BusinessDayAdjustment.NONE
+    business_day_index: int | None = None
+    holiday_calendar: HolidayCalendar = HolidayCalendar.BR_NATIONAL
 
 
 @dataclass(frozen=True)

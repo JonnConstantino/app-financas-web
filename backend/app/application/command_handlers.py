@@ -14,21 +14,26 @@ from app.application.snapshot_mapper import (
     parse_opt_time,
     serialize_entity,
 )
+from app.core.security import ensure_utc
 from app.domain.dates import YearMonth, format_date_br, format_year_month_short
 from app.domain.enums import (
     AccountType,
+    BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
     GoalState,
+    HolidayCalendar,
     OccurrenceStatus,
     RecurringFrequency,
     RecurringPaymentMethod,
+    RecurringScheduleMode,
     ReminderType,
     TransactionType,
 )
 from app.domain.finance.account_balance_engine import AccountBalanceEngine
 from app.domain.finance.credit_card_engine import CreditCardEngine
 from app.domain.finance.loan_engine import LoanEngine
+from app.domain.finance.models import RecurringRule
 from app.domain.finance.planning_engine import PlanningEngine
 from app.domain.money import MAX_CENTS, format_brl, is_within_monetary_bounds, parse_cents_string
 from app.infrastructure.db.models.finance import (
@@ -352,6 +357,192 @@ def _create_installments_and_invoices(
         collector.upsert("credit_installment", inst)
 
 
+def _recurring_rule_record_to_domain(rec: RecurringRuleRecord) -> RecurringRule:
+    return RecurringRule(
+        id=rec.id,
+        type=CategoryType(rec.type),
+        payment_method=RecurringPaymentMethod(rec.payment_method),
+        description=rec.description,
+        expected_amount_cents=rec.expected_amount_cents,
+        category_id=rec.category_id,
+        detail=rec.detail,
+        account_id=rec.account_id,
+        card_id=rec.card_id,
+        frequency=RecurringFrequency(rec.frequency),
+        interval_value=rec.interval_value,
+        start_date=rec.start_date,
+        end_date=rec.end_date,
+        active=rec.active,
+        note=rec.note,
+        created_at=ensure_utc(rec.created_at),
+        updated_at=ensure_utc(rec.updated_at),
+        schedule_mode=RecurringScheduleMode(rec.schedule_mode or RecurringScheduleMode.FIXED_DAY.value),
+        business_day_adjustment=BusinessDayAdjustment(
+            rec.business_day_adjustment or BusinessDayAdjustment.NONE.value
+        ),
+        business_day_index=rec.business_day_index,
+        holiday_calendar=HolidayCalendar(rec.holiday_calendar or HolidayCalendar.BR_NATIONAL.value),
+    )
+
+
+def _parse_recurring_calendar_policy(
+    payload: dict[str, Any],
+    freq: RecurringFrequency,
+) -> tuple[RecurringScheduleMode, BusinessDayAdjustment, int | None, HolidayCalendar]:
+    raw_mode = payload.get("scheduleMode") or RecurringScheduleMode.FIXED_DAY.value
+    try:
+        schedule_mode = RecurringScheduleMode(raw_mode)
+    except ValueError as exc:
+        raise CommandValidationError("VALIDATION_ERROR", f"scheduleMode inválido: {raw_mode}") from exc
+
+    raw_adj = payload.get("businessDayAdjustment") or BusinessDayAdjustment.NONE.value
+    try:
+        adjustment = BusinessDayAdjustment(raw_adj)
+    except ValueError as exc:
+        raise CommandValidationError("VALIDATION_ERROR", f"businessDayAdjustment inválido: {raw_adj}") from exc
+
+    raw_cal = payload.get("holidayCalendar") or HolidayCalendar.BR_NATIONAL.value
+    try:
+        holiday_calendar = HolidayCalendar(raw_cal)
+    except ValueError as exc:
+        raise CommandValidationError("VALIDATION_ERROR", f"holidayCalendar inválido: {raw_cal}") from exc
+
+    raw_idx = payload.get("businessDayIndex")
+    bd_index: int | None = None
+    if schedule_mode in (RecurringScheduleMode.NTH_BUSINESS_DAY, RecurringScheduleMode.LAST_BUSINESS_DAY):
+        if freq not in (RecurringFrequency.MONTHLY, RecurringFrequency.YEARLY):
+            raise CommandValidationError(
+                "VALIDATION_ERROR",
+                "Recorrências por dia útil do mês só são suportadas nas frequências Mensal ou Anual.",
+            )
+        adjustment = BusinessDayAdjustment.NONE
+        if schedule_mode == RecurringScheduleMode.NTH_BUSINESS_DAY:
+            if raw_idx is None:
+                raise CommandValidationError(
+                    "VALIDATION_ERROR",
+                    "Informe o número do dia útil (1 a 23) para recorrências por N-ésimo dia útil.",
+                )
+            try:
+                bd_index = int(raw_idx)
+            except (TypeError, ValueError) as exc:
+                raise CommandValidationError("VALIDATION_ERROR", "businessDayIndex deve ser um número inteiro.") from exc
+            if not (1 <= bd_index <= 23):
+                raise CommandValidationError("VALIDATION_ERROR", "businessDayIndex deve estar entre 1 e 23.")
+    else:
+        bd_index = None
+
+    return schedule_mode, adjustment, bd_index, holiday_calendar
+
+
+def _resolve_auto_generate(payload: dict[str, Any], *, is_device_push: bool) -> bool:
+    if "autoGenerateOccurrences" in payload and payload["autoGenerateOccurrences"] is not None:
+        return bool(payload["autoGenerateOccurrences"])
+    return not is_device_push
+
+
+def _resolve_horizon_months(payload: dict[str, Any]) -> int:
+    raw = payload.get("horizonMonths", PlanningEngine.DEFAULT_HORIZON_MONTHS)
+    try:
+        months = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CommandValidationError("VALIDATION_ERROR", "horizonMonths deve ser um inteiro.") from exc
+    if not (1 <= months <= 36):
+        raise CommandValidationError("VALIDATION_ERROR", "horizonMonths deve estar entre 1 e 36.")
+    return months
+
+
+def _generate_missing_occurrences_for_rule(
+    db: Session,
+    *,
+    rule: RecurringRuleRecord,
+    today: date,
+    now: datetime,
+    collector: MutationCollector,
+    horizon_months: int = PlanningEngine.DEFAULT_HORIZON_MONTHS,
+    range_start_override: date | None = None,
+) -> int:
+    if not rule.active:
+        return 0
+    dom_rule = _recurring_rule_record_to_domain(rule)
+    horizon_end = PlanningEngine.compute_generation_horizon_end(dom_rule, today, horizon_months)
+    gen_start = range_start_override or dom_rule.start_date
+    planned_pairs = PlanningEngine.generate_planned_occurrences_in_range(
+        dom_rule,
+        gen_start,
+        horizon_end,
+        max_occurrences=PlanningEngine.MAX_MATERIALIZED_OCCURRENCES,
+    )
+    if not planned_pairs:
+        return 0
+
+    existing_dates = {
+        o.planned_date
+        for o in db.scalars(
+            select(RecurringOccurrenceRecord).where(RecurringOccurrenceRecord.rule_id == rule.id)
+        ).all()
+    }
+    created_count = 0
+    for planned_dt, effective_dt in planned_pairs:
+        if planned_dt in existing_dates:
+            continue
+        occ = RecurringOccurrenceRecord(
+            id=str(uuid.uuid4()),
+            rule_id=rule.id,
+            planned_date=planned_dt,
+            effective_date=effective_dt,
+            planned_amount_cents=rule.expected_amount_cents,
+            status=OccurrenceStatus.PLANNED.value,
+            realized_source_type=None,
+            realized_source_id=None,
+            override_description=None,
+            override_note=None,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(occ)
+        db.flush()
+        collector.upsert("recurring_occurrence", occ)
+        existing_dates.add(planned_dt)
+        created_count += 1
+    return created_count
+
+
+def _delete_credit_purchase_cascade(
+    db: Session,
+    *,
+    purchase: CreditPurchaseRecord,
+    collector: MutationCollector,
+) -> None:
+    insts = db.scalars(
+        select(CreditInstallmentRecord).where(CreditInstallmentRecord.purchase_id == purchase.id)
+    ).all()
+    inst_ids = [i.id for i in insts]
+    if inst_ids and db.scalar(
+        select(InvoiceAllocationRecord.id).where(InvoiceAllocationRecord.installment_id.in_(inst_ids)).limit(1)
+    ) is not None:
+        raise CommandSemanticConflictError(
+            "PURCHASE_HAS_PAYMENTS",
+            "Não é possível remover ou reverter compra no cartão com pagamentos de fatura registrados. Estorne os pagamentos primeiro.",
+            entity_refs=[("credit_purchase", purchase.id)],
+        )
+    for adj in db.scalars(
+        select(CreditAdjustmentRecord).where(CreditAdjustmentRecord.purchase_id == purchase.id)
+    ).all():
+        aid = adj.id
+        db.delete(adj)
+        collector.delete("credit_adjustment", aid)
+    db.flush()
+    for inst in insts:
+        iid = inst.id
+        db.delete(inst)
+        collector.delete("credit_installment", iid)
+    db.flush()
+    pid = purchase.id
+    db.delete(purchase)
+    db.flush()
+    collector.delete("credit_purchase", pid)
+
+
 def dispatch_command(
     db: Session,
     *,
@@ -359,6 +550,7 @@ def dispatch_command(
     payload: dict[str, Any],
     today: date,
     now: datetime,
+    is_device_push: bool = False,
 ) -> MutationCollector:
     collector = MutationCollector()
 
@@ -1882,6 +2074,9 @@ def dispatch_command(
             raise CommandValidationError("VALIDATION_ERROR", "Data final anterior ao início.")
         active = bool(payload.get("active", True))
         note = _opt_str(payload, "note")
+        schedule_mode, bd_adjustment, bd_index, holiday_calendar = _parse_recurring_calendar_policy(payload, freq)
+        auto_generate = _resolve_auto_generate(payload, is_device_push=is_device_push)
+        horizon_months = _resolve_horizon_months(payload)
 
         if pay_method == RecurringPaymentMethod.CREDIT_CARD:
             if cat_type != CategoryType.EXPENSE:
@@ -1917,16 +2112,62 @@ def dispatch_command(
                 end_date=end_dt,
                 active=active,
                 note=note,
+                schedule_mode=schedule_mode.value,
+                business_day_adjustment=bd_adjustment.value,
+                business_day_index=bd_index,
+                holiday_calendar=holiday_calendar.value,
                 created_at=now,
                 updated_at=now,
             )
             db.add(rec)
             db.flush()
             collector.upsert("recurring_rule", rec)
+
+            explicit_occs = payload.get("occurrences")
+            if isinstance(explicit_occs, list):
+                dom_rule = _recurring_rule_record_to_domain(rec)
+                seen_planned: set[date] = set()
+                for item in explicit_occs:
+                    planned_dt = _req_date(item, "plannedDate")
+                    if planned_dt in seen_planned:
+                        continue
+                    occ_id = _req_uuid(item, "id")
+                    eff_dt = _opt_date(item, "effectiveDate") or PlanningEngine.compute_effective_date(
+                        dom_rule, planned_dt
+                    )
+                    amt = _req_cents(item, "plannedAmountCents", positive=True)
+                    occ = RecurringOccurrenceRecord(
+                        id=occ_id,
+                        rule_id=rule_id,
+                        planned_date=planned_dt,
+                        effective_date=eff_dt,
+                        planned_amount_cents=amt,
+                        status=OccurrenceStatus.PLANNED.value,
+                        realized_source_type=None,
+                        realized_source_id=None,
+                        override_description=None,
+                        override_note=None,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(occ)
+                    db.flush()
+                    collector.upsert("recurring_occurrence", occ)
+                    seen_planned.add(planned_dt)
+            elif auto_generate and rec.active:
+                _generate_missing_occurrences_for_rule(
+                    db,
+                    rule=rec,
+                    today=today,
+                    now=now,
+                    collector=collector,
+                    horizon_months=horizon_months,
+                )
         else:
             rec = db.get(RecurringRuleRecord, rule_id)
             if rec is None:
                 raise CommandValidationError("RULE_NOT_FOUND", "Recorrência não encontrada.")
+            old_start_date = rec.start_date
             rec.type = cat_type.value
             rec.payment_method = pay_method.value
             rec.description = desc
@@ -1941,21 +2182,67 @@ def dispatch_command(
             rec.end_date = end_dt
             rec.active = active
             rec.note = note
+            rec.schedule_mode = schedule_mode.value
+            rec.business_day_adjustment = bd_adjustment.value
+            rec.business_day_index = bd_index
+            rec.holiday_calendar = holiday_calendar.value
             rec.updated_at = now
             db.flush()
             collector.upsert("recurring_rule", rec)
-            regen_from = _opt_date(payload, "regenerateFromDate") or today
-            for old_occ in db.scalars(
-                select(RecurringOccurrenceRecord).where(
-                    RecurringOccurrenceRecord.rule_id == rule_id,
-                    RecurringOccurrenceRecord.status == OccurrenceStatus.PLANNED.value,
-                    RecurringOccurrenceRecord.planned_date >= regen_from,
-                )
-            ).all():
-                oid = old_occ.id
-                db.delete(old_occ)
-                collector.delete("recurring_occurrence", oid)
+
+            explicit_regen_from = _opt_date(payload, "regenerateFromDate")
+            apply_to_all_pending = bool(
+                payload.get("applyToAllPending", explicit_regen_from is None and not is_device_push)
+            )
+            if explicit_regen_from is not None:
+                regen_from = explicit_regen_from
+            elif apply_to_all_pending:
+                regen_from = min(old_start_date, start_dt)
+            else:
+                regen_from = today
+
+            dom_rule = _recurring_rule_record_to_domain(rec)
+            horizon_end = PlanningEngine.compute_generation_horizon_end(dom_rule, today, horizon_months)
+            new_pairs = PlanningEngine.generate_planned_occurrences_in_range(
+                dom_rule,
+                dom_rule.start_date,
+                horizon_end,
+                max_occurrences=PlanningEngine.MAX_MATERIALIZED_OCCURRENCES,
+            )
+            new_schedule_map = {planned_dt: eff_dt for planned_dt, eff_dt in new_pairs}
+
+            planned_stmt = select(RecurringOccurrenceRecord).where(
+                RecurringOccurrenceRecord.rule_id == rule_id,
+                RecurringOccurrenceRecord.status == OccurrenceStatus.PLANNED.value,
+            )
+            if not apply_to_all_pending:
+                planned_stmt = planned_stmt.where(RecurringOccurrenceRecord.planned_date >= regen_from)
+
+            for old_occ in db.scalars(planned_stmt).all():
+                if auto_generate and old_occ.planned_date in new_schedule_map:
+                    new_eff = new_schedule_map[old_occ.planned_date]
+                    if old_occ.effective_date != new_eff or old_occ.planned_amount_cents != expected_amt:
+                        old_occ.effective_date = new_eff
+                        old_occ.planned_amount_cents = expected_amt
+                        old_occ.updated_at = now
+                        db.flush()
+                        collector.upsert("recurring_occurrence", old_occ)
+                else:
+                    oid = old_occ.id
+                    db.delete(old_occ)
+                    collector.delete("recurring_occurrence", oid)
             db.flush()
+
+            if auto_generate and rec.active:
+                _generate_missing_occurrences_for_rule(
+                    db,
+                    rule=rec,
+                    today=today,
+                    now=now,
+                    collector=collector,
+                    horizon_months=horizon_months,
+                    range_start_override=None if apply_to_all_pending else max(dom_rule.start_date, regen_from),
+                )
         return collector
 
     if command == "recurringRule.setActive":
@@ -1967,6 +2254,132 @@ def dispatch_command(
         rec.updated_at = now
         db.flush()
         collector.upsert("recurring_rule", rec)
+        auto_generate = _resolve_auto_generate(payload, is_device_push=is_device_push)
+        if rec.active and auto_generate:
+            horizon_months = _resolve_horizon_months(payload)
+            _generate_missing_occurrences_for_rule(
+                db,
+                rule=rec,
+                today=today,
+                now=now,
+                collector=collector,
+                horizon_months=horizon_months,
+            )
+        return collector
+
+    if command == "recurringRule.delete":
+        rule_id = _req_uuid(payload, "id")
+        mode = str(payload.get("mode") or "KEEP_HISTORY")
+        if mode not in ("KEEP_HISTORY", "DELETE_ALL_HISTORY"):
+            raise CommandValidationError(
+                "VALIDATION_ERROR",
+                "mode deve ser 'KEEP_HISTORY' ou 'DELETE_ALL_HISTORY'.",
+            )
+        if mode == "DELETE_ALL_HISTORY" and payload.get("confirmDeleteHistory") is not True:
+            raise CommandValidationError(
+                "CONFIRMATION_REQUIRED",
+                "Confirmação explícita (confirmDeleteHistory=true) obrigatória para excluir todo o histórico financeiro.",
+            )
+
+        rule = db.get(RecurringRuleRecord, rule_id)
+        if rule is None:
+            raise CommandValidationError("RULE_NOT_FOUND", "Recorrência não encontrada.")
+
+        occs = db.scalars(
+            select(RecurringOccurrenceRecord).where(RecurringOccurrenceRecord.rule_id == rule_id)
+        ).all()
+
+        if mode == "KEEP_HISTORY":
+            for occ in occs:
+                if (
+                    occ.status == OccurrenceStatus.REALIZED.value
+                    and occ.realized_source_type == "TRANSACTION"
+                    and occ.realized_source_id
+                ):
+                    tx = db.get(TransactionRecord, occ.realized_source_id)
+                    if tx is not None and tx.source_type == "RECURRING" and tx.source_id == occ.id:
+                        tx.source_type = None
+                        tx.source_id = None
+                        tx.updated_at = now
+                        db.flush()
+                        collector.upsert("transaction", tx)
+            for occ in occs:
+                oid = occ.id
+                db.delete(occ)
+                collector.delete("recurring_occurrence", oid)
+            db.flush()
+            db.delete(rule)
+            db.flush()
+            collector.delete("recurring_rule", rule_id)
+            return collector
+
+        # mode == "DELETE_ALL_HISTORY"
+        tx_ids_to_delete: list[str] = []
+        purchase_ids_to_delete: list[str] = []
+        for occ in occs:
+            if occ.status != OccurrenceStatus.REALIZED.value or not occ.realized_source_id:
+                continue
+            if occ.realized_source_type == "TRANSACTION":
+                if occ.realized_source_id not in tx_ids_to_delete:
+                    tx_ids_to_delete.append(occ.realized_source_id)
+            elif occ.realized_source_type == "CREDIT_PURCHASE":
+                if occ.realized_source_id not in purchase_ids_to_delete:
+                    purchase_ids_to_delete.append(occ.realized_source_id)
+
+        # Pre-validate all realized linked records before any destructive change
+        txs_to_delete: list[TransactionRecord] = []
+        for tx_id in tx_ids_to_delete:
+            tx = db.get(TransactionRecord, tx_id)
+            if tx is None:
+                continue
+            if tx.type not in (TransactionType.RECEIPT.value, TransactionType.DIRECT_EXPENSE.value):
+                raise CommandValidationError(
+                    "MANAGED_BY_SOURCE",
+                    "Um lançamento vinculado a esta recorrência é controlado por outro módulo e não pode ser excluído aqui.",
+                )
+            txs_to_delete.append(tx)
+
+        purchases_to_delete: list[CreditPurchaseRecord] = []
+        for pid in purchase_ids_to_delete:
+            purchase = db.get(CreditPurchaseRecord, pid)
+            if purchase is None:
+                continue
+            inst_ids = [
+                i.id
+                for i in db.scalars(
+                    select(CreditInstallmentRecord).where(CreditInstallmentRecord.purchase_id == pid)
+                ).all()
+            ]
+            if inst_ids and db.scalar(
+                select(InvoiceAllocationRecord.id).where(InvoiceAllocationRecord.installment_id.in_(inst_ids)).limit(1)
+            ) is not None:
+                raise CommandSemanticConflictError(
+                    "PURCHASE_HAS_PAYMENTS",
+                    "Não é possível excluir todo o histórico porque existe compra no cartão já paga em fatura. Use a exclusão preservando o histórico ou estorne o pagamento primeiro.",
+                    entity_refs=[("credit_purchase", pid)],
+                )
+            purchases_to_delete.append(purchase)
+
+        # Delete occurrences first (child), then rule (parent), then linked financial entries
+        for occ in occs:
+            oid = occ.id
+            db.delete(occ)
+            collector.delete("recurring_occurrence", oid)
+        db.flush()
+
+        db.delete(rule)
+        db.flush()
+        collector.delete("recurring_rule", rule_id)
+
+        for tx in txs_to_delete:
+            tid = tx.id
+            db.delete(tx)
+            db.flush()
+            collector.delete("transaction", tid)
+
+        for purchase in purchases_to_delete:
+            _delete_credit_purchase_cascade(db, purchase=purchase, collector=collector)
+
         return collector
 
     if command == "recurringOccurrence.generate":
@@ -1974,16 +2387,32 @@ def dispatch_command(
         rule = db.get(RecurringRuleRecord, rule_id)
         if rule is None:
             raise CommandValidationError("RULE_NOT_FOUND", "Recorrência não encontrada.")
+        explicit_occs = payload.get("occurrences")
+        if explicit_occs is None:
+            horizon_months = _resolve_horizon_months(payload)
+            _generate_missing_occurrences_for_rule(
+                db,
+                rule=rule,
+                today=today,
+                now=now,
+                collector=collector,
+                horizon_months=horizon_months,
+            )
+            return collector
+
+        dom_rule = _recurring_rule_record_to_domain(rule)
         existing_dates = {
             o.planned_date
             for o in db.scalars(select(RecurringOccurrenceRecord).where(RecurringOccurrenceRecord.rule_id == rule_id)).all()
         }
-        for item in payload.get("occurrences") or []:
+        for item in explicit_occs:
             planned_dt = _req_date(item, "plannedDate")
             if planned_dt in existing_dates:
                 continue
             occ_id = _req_uuid(item, "id")
-            eff_dt = _opt_date(item, "effectiveDate") or planned_dt
+            if db.get(RecurringOccurrenceRecord, occ_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", f"ID de ocorrência já existe: {occ_id}")
+            eff_dt = _opt_date(item, "effectiveDate") or PlanningEngine.compute_effective_date(dom_rule, planned_dt)
             amt = _req_cents(item, "plannedAmountCents", positive=True)
             occ = RecurringOccurrenceRecord(
                 id=occ_id,
@@ -2121,6 +2550,75 @@ def dispatch_command(
             collector.upsert("recurring_occurrence", occ)
         return collector
 
+    if command == "recurringOccurrence.revert":
+        occ_id = _req_uuid(payload, "occurrenceId")
+        occ = db.get(RecurringOccurrenceRecord, occ_id)
+        if occ is None:
+            raise CommandValidationError("OCCURRENCE_NOT_FOUND", "Ocorrência não encontrada.")
+        if occ.status != OccurrenceStatus.REALIZED.value:
+            raise CommandSemanticConflictError(
+                "OCCURRENCE_NOT_REALIZED",
+                f"Somente ocorrências confirmadas podem ser revertidas (status atual: {occ.status}).",
+                entity_refs=[("recurring_occurrence", occ_id)],
+            )
+
+        src_type = occ.realized_source_type
+        src_id = occ.realized_source_id
+        delete_linked_external = bool(payload.get("deleteLinkedSource", False))
+
+        tx_to_delete: TransactionRecord | None = None
+        purchase_to_delete: CreditPurchaseRecord | None = None
+
+        if src_type == "TRANSACTION" and src_id:
+            tx = db.get(TransactionRecord, src_id)
+            if tx is not None:
+                is_created_by_occ = tx.source_type == "RECURRING" and tx.source_id == occ.id
+                if is_created_by_occ or delete_linked_external:
+                    if tx.type not in (TransactionType.RECEIPT.value, TransactionType.DIRECT_EXPENSE.value):
+                        raise CommandValidationError(
+                            "MANAGED_BY_SOURCE",
+                            "O lançamento associado é controlado por outro módulo e não pode ser revertido aqui.",
+                        )
+                    tx_to_delete = tx
+        elif src_type == "CREDIT_PURCHASE" and src_id:
+            purchase = db.get(CreditPurchaseRecord, src_id)
+            if purchase is not None:
+                inst_ids = [
+                    i.id
+                    for i in db.scalars(
+                        select(CreditInstallmentRecord).where(CreditInstallmentRecord.purchase_id == purchase.id)
+                    ).all()
+                ]
+                if inst_ids and db.scalar(
+                    select(InvoiceAllocationRecord.id)
+                    .where(InvoiceAllocationRecord.installment_id.in_(inst_ids))
+                    .limit(1)
+                ) is not None:
+                    raise CommandSemanticConflictError(
+                        "PURCHASE_HAS_PAYMENTS",
+                        "Não é possível reverter ocorrência cuja compra no cartão já possui pagamento de fatura. Estorne o pagamento primeiro.",
+                        entity_refs=[("credit_purchase", purchase.id), ("recurring_occurrence", occ_id)],
+                    )
+                purchase_to_delete = purchase
+
+        occ.status = OccurrenceStatus.PLANNED.value
+        occ.realized_source_type = None
+        occ.realized_source_id = None
+        occ.updated_at = now
+        db.flush()
+        collector.upsert("recurring_occurrence", occ)
+
+        if tx_to_delete is not None:
+            tid = tx_to_delete.id
+            db.delete(tx_to_delete)
+            db.flush()
+            collector.delete("transaction", tid)
+
+        if purchase_to_delete is not None:
+            _delete_credit_purchase_cascade(db, purchase=purchase_to_delete, collector=collector)
+
+        return collector
+
     if command == "recurringOccurrence.linkExisting":
         occ_id = _req_uuid(payload, "occurrenceId")
         source_type = _req_str(payload, "sourceType", max_len=32)
@@ -2161,13 +2659,16 @@ def dispatch_command(
         if occ.status == OccurrenceStatus.REALIZED.value:
             raise CommandSemanticConflictError(
                 "OCCURRENCE_ALREADY_REALIZED",
-                "Ocorrência já realizada não pode ter estado alterado aqui.",
+                "Ocorrência já realizada não pode ter estado alterado aqui. Use a reversão de confirmação primeiro.",
                 entity_refs=[("recurring_occurrence", occ_id)],
             )
         occ.effective_date = eff_dt
         occ.planned_amount_cents = amt
         occ.status = status.value
-        occ.override_description = _opt_str(payload, "overrideDescription", max_len=255)
+        if "overrideDescription" in payload:
+            occ.override_description = _opt_str(payload, "overrideDescription", max_len=255)
+        if "overrideNote" in payload:
+            occ.override_note = _opt_str(payload, "overrideNote")
         occ.updated_at = now
         db.flush()
         collector.upsert("recurring_occurrence", occ)

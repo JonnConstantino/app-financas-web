@@ -267,14 +267,16 @@
       "androidMethod": "FinanceRepository.saveRecurringRule",
       "requiredExpectedRevisions": ["category:categoryId"],
       "requiredPayloadFields": ["id", "type", "paymentMethod", "description", "expectedAmountCents", "categoryId", "frequency", "intervalValue", "startDate", "active"],
-      "affectedEntities": ["recurring_rule"]
+      "optionalPayloadFields": ["detail", "accountId", "cardId", "endDate", "note", "scheduleMode", "businessDayAdjustment", "businessDayIndex", "holidayCalendar", "autoGenerateOccurrences", "horizonMonths", "occurrences"],
+      "affectedEntities": ["recurring_rule", "recurring_occurrence"]
     },
     {
       "command": "recurringRule.update",
       "commandVersion": 1,
       "androidMethod": "FinanceRepository.saveRecurringRule",
       "requiredExpectedRevisions": ["recurring_rule:id", "category:categoryId"],
-      "requiredPayloadFields": ["id", "type", "paymentMethod", "description", "expectedAmountCents", "categoryId", "frequency", "intervalValue", "startDate", "active", "regenerateFromDate"],
+      "requiredPayloadFields": ["id", "type", "paymentMethod", "description", "expectedAmountCents", "categoryId", "frequency", "intervalValue", "startDate", "active"],
+      "optionalPayloadFields": ["detail", "accountId", "cardId", "endDate", "note", "scheduleMode", "businessDayAdjustment", "businessDayIndex", "holidayCalendar", "regenerateFromDate", "applyToAllPending", "autoGenerateOccurrences", "horizonMonths"],
       "affectedEntities": ["recurring_rule", "recurring_occurrence"]
     },
     {
@@ -283,14 +285,25 @@
       "androidMethod": "FinanceRepository.toggleRecurringRuleActive",
       "requiredExpectedRevisions": ["recurring_rule:id"],
       "requiredPayloadFields": ["id", "active"],
-      "affectedEntities": ["recurring_rule"]
+      "optionalPayloadFields": ["autoGenerateOccurrences", "horizonMonths"],
+      "affectedEntities": ["recurring_rule", "recurring_occurrence"]
+    },
+    {
+      "command": "recurringRule.delete",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.deleteRecurringRule",
+      "requiredExpectedRevisions": ["recurring_rule:id"],
+      "requiredPayloadFields": ["id"],
+      "optionalPayloadFields": ["mode", "confirmDeleteHistory"],
+      "affectedEntities": ["transaction", "credit_adjustment", "credit_installment", "credit_purchase", "recurring_occurrence", "recurring_rule"]
     },
     {
       "command": "recurringOccurrence.generate",
       "commandVersion": 1,
       "androidMethod": "FinanceRepository.ensureRecurringOccurrencesGenerated",
       "requiredExpectedRevisions": ["recurring_rule:ruleId"],
-      "requiredPayloadFields": ["ruleId", "occurrences"],
+      "requiredPayloadFields": ["ruleId"],
+      "optionalPayloadFields": ["occurrences", "horizonMonths"],
       "affectedEntities": ["recurring_occurrence"]
     },
     {
@@ -300,6 +313,15 @@
       "requiredExpectedRevisions": ["recurring_occurrence:occurrenceId", "recurring_rule:ruleId"],
       "requiredPayloadFields": ["occurrenceId", "ruleId", "actualAmountCents", "actualDate"],
       "affectedEntities": ["transaction", "credit_purchase", "invoice", "credit_installment", "recurring_occurrence"]
+    },
+    {
+      "command": "recurringOccurrence.revert",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.revertRecurringOccurrence",
+      "requiredExpectedRevisions": ["recurring_occurrence:occurrenceId"],
+      "requiredPayloadFields": ["occurrenceId"],
+      "optionalPayloadFields": ["deleteLinkedSource"],
+      "affectedEntities": ["recurring_occurrence", "transaction", "credit_adjustment", "credit_installment", "credit_purchase"]
     },
     {
       "command": "recurringOccurrence.linkExisting",
@@ -315,6 +337,7 @@
       "androidMethod": "FinanceRepository.updateSingleOccurrence",
       "requiredExpectedRevisions": ["recurring_occurrence:occurrenceId"],
       "requiredPayloadFields": ["occurrenceId", "effectiveDate", "plannedAmountCents", "status"],
+      "optionalPayloadFields": ["overrideDescription", "overrideNote"],
       "affectedEntities": ["recurring_occurrence"]
     },
     {

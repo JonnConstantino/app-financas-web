@@ -8,17 +8,24 @@ from enum import StrEnum
 from app.domain.dates import (
     DateRange,
     YearMonth,
+    adjust_business_day,
     clamp_day_of_month,
     format_date_br,
     format_year_month_short,
+    last_business_day_of_month,
+    nth_business_day_of_month,
+    rolling_horizon_end,
 )
 from app.domain.enums import (
+    BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
     GoalState,
+    HolidayCalendar,
     OccurrenceStatus,
     RecurringFrequency,
     RecurringPaymentMethod,
+    RecurringScheduleMode,
     TransactionType,
 )
 from app.domain.finance.account_balance_engine import AccountBalanceEngine
@@ -153,22 +160,58 @@ def _minus_months_date(d: date, months: int) -> date:
 
 
 class PlanningEngine:
-    """Exact port of Kotlin PlanningEngine (post-REVIEW_REPORT.md)."""
+    """Exact port of Kotlin PlanningEngine (post-REVIEW_REPORT.md) with business-day calendar support."""
 
     MAX_WINDOW_OCCURRENCES = 100_000
+    DEFAULT_HORIZON_MONTHS = 12
+    MAX_MATERIALIZED_OCCURRENCES = 1_500
 
     @staticmethod
-    def generate_planned_dates_in_range(
+    def compute_effective_date(rule: RecurringRule, planned_date: date) -> date:
+        if rule.schedule_mode != RecurringScheduleMode.FIXED_DAY:
+            return planned_date
+        return adjust_business_day(planned_date, rule.business_day_adjustment, rule.holiday_calendar)
+
+    @staticmethod
+    def compute_generation_horizon_end(
+        rule: RecurringRule,
+        today: date,
+        horizon_months: int = DEFAULT_HORIZON_MONTHS,
+    ) -> date:
+        base_end = rolling_horizon_end(today, horizon_months)
+        if rule.start_date > base_end:
+            base_end = rolling_horizon_end(rule.start_date, horizon_months)
+        if rule.end_date is not None and rule.end_date < base_end:
+            return rule.end_date
+        return base_end
+
+    @staticmethod
+    def generate_planned_occurrences_in_range(
         rule: RecurringRule,
         range_start: date,
         range_end: date,
-    ) -> list[date]:
+        *,
+        max_occurrences: int | None = None,
+    ) -> list[tuple[date, date]]:
+        """
+        Generates deterministic `(planned_date, effective_date)` pairs in `[range_start, range_end]`.
+        - FIXED_DAY: anchors on `rule.start_date` with `clamp_day_of_month`, then applies `business_day_adjustment`
+          to derive `effective_date` (keeping `planned_date` stable as the unique schedule key).
+        - NTH_BUSINESS_DAY / LAST_BUSINESS_DAY (MONTHLY or YEARLY): computes the target month's
+          exact business day using `rule.holiday_calendar`; both `planned_date` and `effective_date`
+          equal that business day.
+        """
         eff_start = rule.start_date if rule.start_date > range_start else range_start
         eff_end = rule.end_date if (rule.end_date is not None and rule.end_date < range_end) else range_end
         if eff_end < eff_start:
             return []
 
         interval = max(1, rule.interval_value)
+        is_business_day_mode = (
+            rule.schedule_mode in (RecurringScheduleMode.NTH_BUSINESS_DAY, RecurringScheduleMode.LAST_BUSINESS_DAY)
+            and rule.frequency in (RecurringFrequency.MONTHLY, RecurringFrequency.YEARLY)
+        )
+
         if rule.frequency == RecurringFrequency.CUSTOM_DAYS:
             days = (eff_start - rule.start_date).days
             step = max(0, days // interval)
@@ -185,6 +228,15 @@ class PlanningEngine:
             step = max(0, (years // interval) - 1)
 
         def date_at_step(k: int) -> date:
+            if is_business_day_mode:
+                if rule.frequency == RecurringFrequency.MONTHLY:
+                    target_ym = YearMonth.from_date(rule.start_date).plus_months(k * interval)
+                else:  # YEARLY
+                    target_ym = YearMonth(rule.start_date.year + (k * interval), rule.start_date.month)
+                if rule.schedule_mode == RecurringScheduleMode.LAST_BUSINESS_DAY:
+                    return last_business_day_of_month(target_ym, rule.holiday_calendar)
+                return nth_business_day_of_month(target_ym, rule.business_day_index or 1, rule.holiday_calendar)
+
             if rule.frequency == RecurringFrequency.WEEKLY:
                 return rule.start_date + timedelta(weeks=k * interval)
             if rule.frequency == RecurringFrequency.MONTHLY:
@@ -196,17 +248,32 @@ class PlanningEngine:
                 return clamp_day_of_month(target_ym, rule.start_date.day)
             return rule.start_date + timedelta(days=k * interval)
 
-        dates: list[date] = []
+        limit = max_occurrences if max_occurrences is not None else PlanningEngine.MAX_WINDOW_OCCURRENCES
+        pairs: list[tuple[date, date]] = []
         safety = 0
-        while safety < PlanningEngine.MAX_WINDOW_OCCURRENCES:
-            candidate = date_at_step(step)
-            if candidate > eff_end:
+        while safety < limit:
+            planned = date_at_step(step)
+            if planned > eff_end:
                 break
-            if candidate >= eff_start:
-                dates.append(candidate)
+            if planned >= eff_start:
+                effective = planned if is_business_day_mode else PlanningEngine.compute_effective_date(rule, planned)
+                pairs.append((planned, effective))
                 safety += 1
             step += 1
-        return dates
+        return pairs
+
+    @staticmethod
+    def generate_planned_dates_in_range(
+        rule: RecurringRule,
+        range_start: date,
+        range_end: date,
+    ) -> list[date]:
+        return [
+            planned
+            for planned, _effective in PlanningEngine.generate_planned_occurrences_in_range(
+                rule, range_start, range_end
+            )
+        ]
 
     @staticmethod
     def generate_planned_dates(rule: RecurringRule, horizon_end: date) -> list[date]:
@@ -285,7 +352,9 @@ class PlanningEngine:
         for rule in snapshot.recurring_rules:
             if not rule.active:
                 continue
-            for planned_date in PlanningEngine.generate_planned_dates_in_range(rule, virtual_start, virtual_end):
+            for planned_date, effective_date in PlanningEngine.generate_planned_occurrences_in_range(
+                rule, virtual_start, virtual_end
+            ):
                 key = (rule.id, planned_date)
                 if key in persisted_keys or key in seen_keys:
                     continue
@@ -294,7 +363,7 @@ class PlanningEngine:
                     occ_id=f"virt_{rule.id}_{planned_date.isoformat()}",
                     rule=rule,
                     planned_date=planned_date,
-                    occ_date=planned_date,
+                    occ_date=effective_date,
                     amount_cents=rule.expected_amount_cents,
                     description=rule.description,
                 )

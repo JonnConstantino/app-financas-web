@@ -10,12 +10,15 @@ from app.core.security import ensure_utc
 from app.domain.dates import YearMonth
 from app.domain.enums import (
     AccountType,
+    BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
     GoalState,
+    HolidayCalendar,
     OccurrenceStatus,
     RecurringFrequency,
     RecurringPaymentMethod,
+    RecurringScheduleMode,
     ReminderType,
     TransactionType,
 )
@@ -348,6 +351,12 @@ def load_consistent_snapshot(db: Session) -> FinanceSnapshot:
                 note=r.note,
                 created_at=ensure_utc(r.created_at),
                 updated_at=ensure_utc(r.updated_at),
+                schedule_mode=RecurringScheduleMode(r.schedule_mode or RecurringScheduleMode.FIXED_DAY.value),
+                business_day_adjustment=BusinessDayAdjustment(
+                    r.business_day_adjustment or BusinessDayAdjustment.NONE.value
+                ),
+                business_day_index=r.business_day_index,
+                holiday_calendar=HolidayCalendar(r.holiday_calendar or HolidayCalendar.BR_NATIONAL.value),
             )
             for r in db.scalars(select(RecurringRuleRecord)).all()
         ),
@@ -640,6 +649,10 @@ def serialize_entity(entity_type: str, rec: Any) -> dict[str, Any]:
             "endDate": rec.end_date.isoformat() if rec.end_date else None,
             "active": rec.active,
             "note": rec.note,
+            "scheduleMode": rec.schedule_mode or RecurringScheduleMode.FIXED_DAY.value,
+            "businessDayAdjustment": rec.business_day_adjustment or BusinessDayAdjustment.NONE.value,
+            "businessDayIndex": rec.business_day_index,
+            "holidayCalendar": rec.holiday_calendar or HolidayCalendar.BR_NATIONAL.value,
             "createdAt": fmt_utc(rec.created_at),
             "updatedAt": fmt_utc(rec.updated_at),
         }
@@ -1004,6 +1017,12 @@ def sync_snapshot_dict_to_domain(payload: dict[str, Any]) -> FinanceSnapshot:
                 note=x.get("note"),
                 created_at=parse_utc(x["createdAt"]),
                 updated_at=parse_utc(x["updatedAt"]),
+                schedule_mode=RecurringScheduleMode(x.get("scheduleMode") or RecurringScheduleMode.FIXED_DAY.value),
+                business_day_adjustment=BusinessDayAdjustment(
+                    x.get("businessDayAdjustment") or BusinessDayAdjustment.NONE.value
+                ),
+                business_day_index=int(x["businessDayIndex"]) if x.get("businessDayIndex") is not None else None,
+                holiday_calendar=HolidayCalendar(x.get("holidayCalendar") or HolidayCalendar.BR_NATIONAL.value),
             )
             for x in payload.get("recurringRules", [])
         ),
@@ -1411,6 +1430,10 @@ def replace_financial_tables_in_transaction(db: Session, snapshot: FinanceSnapsh
                 end_date=r.end_date,
                 active=r.active,
                 note=r.note,
+                schedule_mode=r.schedule_mode.value,
+                business_day_adjustment=r.business_day_adjustment.value,
+                business_day_index=r.business_day_index,
+                holiday_calendar=r.holiday_calendar.value,
                 created_at=ensure_utc(r.created_at),
                 updated_at=ensure_utc(r.updated_at),
             )
