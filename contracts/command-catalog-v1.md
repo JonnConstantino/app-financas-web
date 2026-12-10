@@ -55,8 +55,8 @@
 | `creditCard.create` | `account(accountId)` | `id`, `accountId`, `name`, `limitCents?`, `closingDay`, `dueDay`, `colorHex` | `credit_card` (upsert) |
 | `creditCard.update` | `credit_card(id)`, `account(accountId)` | mesmos campos + `updateFutureUnpaidInvoices` | `credit_card`, `invoice[]` abertas futuras afetadas |
 | `creditCard.setArchived` | `credit_card(id)` | `id`, `archived` | `credit_card` (upsert) |
-| `creditPurchase.create` | `credit_card(cardId)`, `category(categoryId)` | `id`, `cardId`, `categoryId`, `description`, `detail?`, `promoteDetailToCategory`, `promotedCategoryId?`, `totalCents`, `date`, `time?`, `installmentCount`, `firstCycle`, `historicalPaidCount`, `note?`, `installmentIds: [uuid...]`, `invoiceCandidates: [{cycle, id}]` | `category?`, `credit_purchase`, `invoice[]`, `credit_installment[]` |
-| `creditPurchase.update` | `credit_purchase(id)`, `credit_card(cardId)`, `category(categoryId)` | mesmos campos (com novos `installmentIds` e `invoiceCandidates` quando houver mudança estrutural) | `category?`, `credit_purchase`, `credit_installment[]` (tombstones + novos se estrutural), `invoice[]` |
+| `creditPurchase.create` | `credit_card(cardId)`, `category(categoryId)` | `id`, `cardId`, `categoryId`, `description`, `detail?`, `promoteDetailToCategory`, `promotedCategoryId?`, `totalCents`, `date`, `time?`, `installmentCount`, `firstCycle`, `historicalPaidCount`, `note?`, `installmentIds: [uuid...]`, `invoiceCandidates: [{cycle, id}]`, `installmentAmountsCents?: [positiveCentsStr...]` | `category?`, `credit_purchase`, `invoice[]`, `credit_installment[]` |
+| `creditPurchase.update` | `credit_purchase(id)`, `credit_card(cardId)`, `category(categoryId)`, `credit_installment(id)?...` | mesmos campos (`installmentAmountsCents?`, `confirmHistoricalPaidAdjustment?`, `confirmClosedInvoiceAdjustment?`; novos `installmentIds` e `invoiceCandidates` quando estrutural; omitir `installmentAmountsCents` em edição apenas de metadados preserva parcelas) | `category?`, `credit_purchase`, `credit_installment[]` (upserts in-place em alteração apenas de valores; tombstones + novos apenas se estrutural), `invoice[]` |
 | `creditPurchase.delete` | `credit_purchase(id)` | `id` | `recurring_occurrence[]` (revertidas p/ `PLANNED`), `credit_adjustment[]` (tombstones), `credit_installment[]` (tombstones), `credit_purchase` (tombstone) |
 | `invoice.pay` | `invoice(invoiceId)`, `account(accountId)` | `paymentId`, `cashTransactionId`, `invoiceId`, `accountId`, `amountCents`, `date`, `time?`, `note?` | `transaction` (`INVOICE_PAYMENT`), `invoice_payment`, `invoice_allocation[]` (tombstones antigas + novas canônicas) |
 | `invoicePayment.delete` | `invoice_payment(paymentId)`, `invoice(invoiceId)` | `paymentId` | `invoice_allocation[]` (tombstones + recomputadas), `invoice_payment` (tombstone), `transaction` (tombstone) |
@@ -281,3 +281,76 @@ Quando `op1` espera `revision: "3"` em `recurring_occurrence`, mas o servidor j�
   ]
 }
 ```
+
+### 3.3 Personalização de parcelas (`creditPurchase.create` / `creditPurchase.update`) e proteção contra cliente legado
+
+**Exemplo 1 — Criação com valores personalizados (R$ 4.118,90 em 21x: 1ª de R$ 196,30 e 20x de R$ 196,13):**
+```json
+{
+  "operationId": "cccc0001-0000-4000-8000-000000000001",
+  "commandVersion": 1,
+  "command": "creditPurchase.create",
+  "dependsOn": [],
+  "expectedRevisions": [
+    {"type": "credit_card", "id": "card0001-0000-4000-8000-000000000001", "revision": "1"},
+    {"type": "category", "id": "cat00001-0000-4000-8000-000000000001", "revision": "1"}
+  ],
+  "payload": {
+    "id": "pur00001-0000-4000-8000-000000000001",
+    "cardId": "card0001-0000-4000-8000-000000000001",
+    "categoryId": "cat00001-0000-4000-8000-000000000001",
+    "description": "Notebook Banco",
+    "totalCents": "411890",
+    "date": "2026-12-09",
+    "installmentCount": 21,
+    "firstCycle": "2027-01",
+    "historicalPaidCount": 0,
+    "promoteDetailToCategory": false,
+    "installmentAmountsCents": [
+      "19630",
+      "19613", "19613", "19613", "19613", "19613",
+      "19613", "19613", "19613", "19613", "19613",
+      "19613", "19613", "19613", "19613", "19613",
+      "19613", "19613", "19613", "19613", "19613"
+    ],
+    "installmentIds": ["...21 UUIDs..."],
+    "invoiceCandidates": [{"cycle": "2027-01", "id": "..."}]
+  }
+}
+```
+
+**Exemplo 2 — Conflito quando cliente antigo tenta alterar `totalCents` ou estrutura de compra personalizada sem `installmentAmountsCents`:**
+```json
+{
+  "operationId": "cccc0002-0000-4000-8000-000000000002",
+  "status": "conflict",
+  "duplicate": false,
+  "commitCursor": null,
+  "changes": [],
+  "error": {
+    "code": "CUSTOM_INSTALLMENTS_REQUIRED",
+    "message": "Esta compra possui valores de parcelas personalizados. Envie installmentAmountsCents explicitamente para alterar total ou estrutura.",
+    "details": {"purchaseId": "pur00001-0000-4000-8000-000000000001", "hasCustomInstallments": true},
+    "requestId": "req_123456"
+  },
+  "currentStates": [
+    {"type": "credit_purchase", "id": "pur00001-0000-4000-8000-000000000001", "revision": "1", "deleted": false, "data": {}},
+    {"type": "credit_installment", "id": "inst0001-...", "revision": "1", "deleted": false, "data": {}}
+  ]
+}
+```
+
+#### Códigos de Erro Normativos (`creditPurchase.create` / `creditPurchase.update`)
+
+| Código | Status Sync / HTTP Web | Motivo |
+|---|---|---|
+| `INVALID_INSTALLMENT_AMOUNTS` | `rejected` / `422` | `installmentAmountsCents` não é uma lista ordenada de strings monetárias. |
+| `INVALID_INSTALLMENT_AMOUNTS_COUNT` | `rejected` / `422` | Quantidade de elementos diferente de `installmentCount`. |
+| `INVALID_INSTALLMENT_AMOUNT` | `rejected` / `422` | Elemento nulo, não string, fracionário, com zeros à esquerda, `<= 0` ou `> MAX_CENTS`. |
+| `INSTALLMENT_SUM_MISMATCH` | `rejected` / `422` | Soma de `installmentAmountsCents` difere de `totalCents`. |
+| `CUSTOM_INSTALLMENTS_REQUIRED` | `conflict` / `409` | Cliente legado omitiu `installmentAmountsCents` ao alterar `totalCents` ou estrutura de compra já personalizada. |
+| `CONFIRMATION_REQUIRED_HISTORICAL_PAID` | `rejected` / `422` | Alteração de parcela historicamente paga sem `confirmHistoricalPaidAdjustment: true`. |
+| `CONFIRMATION_REQUIRED_CLOSED_INVOICE` | `rejected` / `422` | Alteração de parcela em aberto de fatura fechada (`closingDate <= today`) sem `confirmClosedInvoiceAdjustment: true`. |
+| `INSTALLMENT_BELOW_ADJUSTMENTS` | `rejected` / `422` | Novo valor da parcela é inferior aos estornos (`credit_adjustment`) vinculados na fatura. |
+| `PURCHASE_HAS_ADJUSTMENTS` | `rejected` / `422` | Alteração estrutural incompatível com estornos existentes. |
+| `PURCHASE_HAS_PAYMENTS` | `rejected` / `422` | Parcela ou fatura afetada possui pagamento registrado (`invoice_allocation` / `invoice_payment`). |

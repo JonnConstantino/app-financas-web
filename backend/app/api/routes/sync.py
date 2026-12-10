@@ -16,7 +16,7 @@ from app.application.sync_service import (
     push_operations,
     report_conflict,
 )
-from app.core.config import Settings
+from app.core.config import SERVER_CAPABILITIES, Settings
 from app.core.security import utc_now
 from app.infrastructure.db.models.auth import Device
 
@@ -87,6 +87,7 @@ def get_sync_status(
         initialized=dataset.initialized,
         currentCursor=str(dataset.current_cursor),
         serverTimeUtc=utc_now(),
+        capabilities=list(SERVER_CAPABILITIES),
     )
 
 

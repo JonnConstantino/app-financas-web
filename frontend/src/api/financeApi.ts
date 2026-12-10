@@ -269,6 +269,29 @@ export interface InvoiceSummaryItem {
   adjustments: InvoiceAdjustmentDetail[];
 }
 
+export interface CreditPurchaseInstallmentItem {
+  id: string;
+  revision: string;
+  sequence: number;
+  invoiceId: string;
+  invoiceCycle: string;
+  closingDate: string;
+  dueDate: string;
+  invoiceStatus: "OPEN" | "CLOSED" | "PARTIALLY_PAID" | "PAID" | "OVERDUE";
+  isInvoiceClosed: boolean;
+  amountCents: string;
+  historicalPaidCents: string;
+  isHistoricalPaid: boolean;
+  adjustedCents: string;
+  netAmountCents: string;
+  allocatedPaidCents: string;
+  totalPaidCents: string;
+  remainingCents: string;
+  hasCashPayments: boolean;
+  hasAdjustments: boolean;
+  invoiceHasCashPayments: boolean;
+}
+
 export interface CreditPurchaseItem {
   id: string;
   revision: string;
@@ -283,6 +306,14 @@ export interface CreditPurchaseItem {
   firstCycle: string;
   historicalPaidCount: number;
   note: string | null;
+  adjustmentCents: string;
+  netTotalCents: string;
+  paidCents: string;
+  remainingCents: string;
+  paidInstallmentCount: number;
+  hasCashPayments: boolean;
+  hasCustomInstallments: boolean;
+  installments: CreditPurchaseInstallmentItem[];
 }
 
 export interface LoanInstallmentItem {
@@ -674,6 +705,9 @@ export const financeApi = {
 
   listCreditPurchases: (cardId?: string) =>
     apiFetch<{ items: CreditPurchaseItem[] }>(`/api/v1/credit-purchases${buildQuery({ cardId })}`),
+
+  getCreditPurchase: (purchaseId: string) =>
+    apiFetch<CreditPurchaseItem>(`/api/v1/credit-purchases/${purchaseId}`),
 
   listLoans: () => apiFetch<{ items: LoanSummaryItem[] }>("/api/v1/loans"),
 

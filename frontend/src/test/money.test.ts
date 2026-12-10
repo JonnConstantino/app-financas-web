@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   centsToInputValue,
   formatCentsBrl,
+  isCustomInstallmentDistribution,
   parseBrlToCentsString,
+  redistributeInstallmentsCents,
   shiftYearMonth,
   splitInstallmentsCents,
 } from "../lib/money";
@@ -40,5 +42,21 @@ describe("money utilities (BigInt exact cents parity)", () => {
   it("shifts YearMonth safely across year boundaries", () => {
     expect(shiftYearMonth("2026-12", 1)).toBe("2027-01");
     expect(shiftYearMonth("2026-01", -1)).toBe("2025-12");
+  });
+
+  it("redistributes remaining balance deterministically and detects custom distributions", () => {
+    const custom21 = ["19630", ...Array.from({ length: 20 }, () => "19613")];
+    expect(redistributeInstallmentsCents("411890", 21, { 0: "19630" })).toEqual(custom21);
+    expect(isCustomInstallmentDistribution("411890", custom21)).toBe(true);
+    expect(isCustomInstallmentDistribution("411890", splitInstallmentsCents("411890", 21))).toBe(false);
+
+    expect(redistributeInstallmentsCents("30002", 5, { 0: "10000", 2: "5000" })).toEqual([
+      "10000",
+      "5001",
+      "5000",
+      "5001",
+      "5000",
+    ]);
+    expect(redistributeInstallmentsCents("100", 3, { 0: "99" })).toBeNull();
   });
 });

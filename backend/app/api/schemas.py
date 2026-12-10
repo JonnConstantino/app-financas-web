@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.config import SERVER_CAPABILITIES
+
 
 class ApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -31,6 +33,7 @@ class DatasetSummaryResponse(ApiModel):
     schemaVersion: int
     initialized: bool
     currentCursor: str
+    capabilities: list[str] = Field(default_factory=lambda: list(SERVER_CAPABILITIES))
 
 
 class SessionStatusResponse(ApiModel):
@@ -97,6 +100,7 @@ class PairDeviceResponse(ApiModel):
     epoch: str
     protocolVersion: int
     schemaVersion: int
+    capabilities: list[str] = Field(default_factory=lambda: list(SERVER_CAPABILITIES))
 
 
 class DeviceSummaryResponse(ApiModel):
@@ -125,3 +129,4 @@ class SyncStatusResponse(ApiModel):
     initialized: bool
     currentCursor: str
     serverTimeUtc: datetime
+    capabilities: list[str] = Field(default_factory=lambda: list(SERVER_CAPABILITIES))

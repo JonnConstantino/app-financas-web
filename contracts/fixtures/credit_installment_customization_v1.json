@@ -1,0 +1,142 @@
+{
+  "fixtureVersion": 1,
+  "protocolVersion": 1,
+  "commandVersion": 1,
+  "requiredCapabilities": [
+    "credit_purchase.custom_installments.v1"
+  ],
+  "contractReference": "CONTRATO_SYNC_V1.md",
+  "distributionCases": [
+    {
+      "id": "auto_split_411890_in_21",
+      "totalCents": "411890",
+      "installmentCount": 21,
+      "expectedAuto": [
+        "19614", "19614", "19614", "19614", "19614",
+        "19614", "19614", "19614", "19614", "19614",
+        "19614", "19614", "19614", "19614", "19614",
+        "19614", "19614", "19613", "19613", "19613",
+        "19613"
+      ]
+    },
+    {
+      "id": "custom_bank_411890_in_21",
+      "totalCents": "411890",
+      "installmentCount": 21,
+      "installmentAmountsCents": [
+        "19630", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613"
+      ],
+      "isCustom": true
+    }
+  ],
+  "redistributionCases": [
+    {
+      "id": "redistribute_first_fixed_411890_in_21",
+      "totalCents": "411890",
+      "installmentCount": 21,
+      "fixedByIndex": {
+        "0": "19630"
+      },
+      "expected": [
+        "19630", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613"
+      ]
+    },
+    {
+      "id": "redistribute_non_contiguous_fixed_30002_in_5",
+      "totalCents": "30002",
+      "installmentCount": 5,
+      "fixedByIndex": {
+        "0": "10000",
+        "2": "5000"
+      },
+      "expected": [
+        "10000",
+        "5001",
+        "5000",
+        "5001",
+        "5000"
+      ]
+    }
+  ],
+  "validationCases": [
+    {
+      "id": "reject_sum_mismatch_411900_vs_411890",
+      "command": "creditPurchase.create",
+      "totalCents": "411900",
+      "installmentCount": 21,
+      "installmentAmountsCents": [
+        "19630", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613", "19613", "19613", "19613", "19613",
+        "19613"
+      ],
+      "expectedStatus": "rejected",
+      "expectedErrorCode": "INSTALLMENT_SUM_MISMATCH"
+    },
+    {
+      "id": "reject_count_mismatch",
+      "command": "creditPurchase.create",
+      "totalCents": "411890",
+      "installmentCount": 21,
+      "installmentAmountsCents": ["19630", "19613"],
+      "expectedStatus": "rejected",
+      "expectedErrorCode": "INVALID_INSTALLMENT_AMOUNTS_COUNT"
+    },
+    {
+      "id": "reject_fractional_cents_string",
+      "command": "creditPurchase.create",
+      "totalCents": "20000",
+      "installmentCount": 2,
+      "installmentAmountsCents": ["100.00", "10000"],
+      "expectedStatus": "rejected",
+      "expectedErrorCode": "INVALID_INSTALLMENT_AMOUNT"
+    },
+    {
+      "id": "reject_non_positive_amount",
+      "command": "creditPurchase.create",
+      "totalCents": "20000",
+      "installmentCount": 2,
+      "installmentAmountsCents": ["0", "20000"],
+      "expectedStatus": "rejected",
+      "expectedErrorCode": "INVALID_INSTALLMENT_AMOUNT"
+    }
+  ],
+  "syncBehaviorRules": {
+    "metadataOnlyUpdateWithoutInstallmentAmounts": {
+      "preservesCustomInstallments": true,
+      "emitsInstallmentChanges": false
+    },
+    "totalOrStructuralUpdateWithoutInstallmentAmountsOnCustomPurchase": {
+      "expectedStatus": "conflict",
+      "expectedErrorCode": "CUSTOM_INSTALLMENTS_REQUIRED",
+      "returnsCurrentStatesFor": ["credit_purchase", "credit_installment"]
+    },
+    "valueOnlyUpdateWithInstallmentAmounts": {
+      "updatesInPlace": true,
+      "preservesInstallmentIdsAndInvoices": true,
+      "emitsTombstones": false
+    },
+    "historicalPaidInstallmentAdjustment": {
+      "requiresConfirmationField": "confirmHistoricalPaidAdjustment",
+      "expectedErrorCodeWithoutConfirmation": "CONFIRMATION_REQUIRED_HISTORICAL_PAID",
+      "createsRetroactiveCashTransactions": false
+    },
+    "closedInvoiceUnpaidInstallmentAdjustment": {
+      "requiresConfirmationField": "confirmClosedInvoiceAdjustment",
+      "expectedErrorCodeWithoutConfirmation": "CONFIRMATION_REQUIRED_CLOSED_INVOICE"
+    },
+    "cashPaidInstallmentOrPaidInvoice": {
+      "expectedErrorCode": "PURCHASE_HAS_PAYMENTS",
+      "allowsUnpaidInstallmentsOfPartiallyPaidPurchase": true
+    }
+  }
+}

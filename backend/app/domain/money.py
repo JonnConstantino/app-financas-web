@@ -47,6 +47,86 @@ def split_installments(total_cents: int, count: int) -> list[int]:
     return [base + 1 if idx < remainder else base for idx in range(count)]
 
 
+def validate_installment_amounts(
+    total_cents: int,
+    installment_count: int,
+    amounts_cents: list[int],
+) -> list[int]:
+    """Validates an explicit installment distribution against total_cents, count, and integer bounds."""
+    if installment_count < 1:
+        raise ValueError("Número de parcelas deve ser pelo menos 1.")
+    if total_cents <= 0 or total_cents > MAX_CENTS:
+        raise ValueError("Valor total fora dos limites suportados.")
+    if len(amounts_cents) != installment_count:
+        raise ValueError(
+            f"Quantidade de parcelas ({len(amounts_cents)}) deve ser igual a installmentCount ({installment_count})."
+        )
+    validated: list[int] = []
+    for idx, amt in enumerate(amounts_cents):
+        if isinstance(amt, bool) or not isinstance(amt, int):
+            raise ValueError(f"Valor da parcela {idx + 1} deve ser inteiro em centavos.")
+        if amt <= 0 or amt > MAX_CENTS:
+            raise ValueError(f"Valor da parcela {idx + 1} fora dos limites suportados.")
+        validated.append(amt)
+    actual_sum = sum(validated)
+    if actual_sum != total_cents:
+        raise ValueError(
+            f"A soma das parcelas ({actual_sum}) deve corresponder exatamente ao total ({total_cents})."
+        )
+    return validated
+
+
+def redistribute_installments(
+    total_cents: int,
+    count: int,
+    fixed_amounts_by_index: dict[int, int],
+) -> list[int]:
+    """
+    Deterministically redistributes remaining balance across non-fixed installments.
+    Remainder cents go to earliest non-fixed installments with no cent creation or loss.
+    """
+    if count < 1:
+        raise ValueError("Número de parcelas deve ser pelo menos 1.")
+    if total_cents <= 0 or total_cents > MAX_CENTS:
+        raise ValueError("Valor total fora dos limites suportados.")
+
+    fixed_clean: dict[int, int] = {}
+    for idx, amt in fixed_amounts_by_index.items():
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= count:
+            raise ValueError(f"Índice de parcela inválido: {idx}.")
+        if isinstance(amt, bool) or not isinstance(amt, int) or amt <= 0 or amt > MAX_CENTS:
+            raise ValueError(f"Valor fixado da parcela {idx + 1} inválido.")
+        fixed_clean[idx] = amt
+
+    free_indices = [i for i in range(count) if i not in fixed_clean]
+    fixed_sum = sum(fixed_clean.values())
+    if not free_indices:
+        if fixed_sum != total_cents:
+            raise ValueError("Todas as parcelas estão fixadas e a soma difere do total.")
+        return [fixed_clean[i] for i in range(count)]
+
+    remaining = total_cents - fixed_sum
+    if remaining < len(free_indices):
+        raise ValueError(
+            "Saldo restante insuficiente para distribuir pelo menos R$ 0,01 às parcelas não fixadas."
+        )
+
+    free_amounts = split_installments(remaining, len(free_indices))
+    result = [0] * count
+    for idx, amt in fixed_clean.items():
+        result[idx] = amt
+    for free_idx, amt in zip(free_indices, free_amounts):
+        result[free_idx] = amt
+    return result
+
+
+def is_custom_installment_distribution(total_cents: int, amounts_cents: list[int]) -> bool:
+    """Returns True when persisted installment amounts differ from automatic split_installments."""
+    if not amounts_cents:
+        return False
+    return amounts_cents != split_installments(total_cents, len(amounts_cents))
+
+
 def calculate_percentage(part_cents: int, total_cents: int) -> float:
     """Display-only percentage matching Android MoneyFormatter.calculatePercentage. Never divides by zero."""
     if total_cents == 0:

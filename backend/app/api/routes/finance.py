@@ -43,6 +43,7 @@ from app.domain.finance.financial_report_engine import FinancialReportEngine, Re
 from app.domain.finance.loan_engine import LoanEngine
 from app.domain.finance.planning_engine import PlanningEngine
 from app.domain.finance.reminder_evaluator import ReminderEvaluator
+from app.domain.money import is_custom_installment_distribution
 from app.infrastructure.db.models.auth import OwnerAccount, WebSession
 from app.infrastructure.db.models.finance import (
     AccountRecord,
@@ -454,6 +455,47 @@ def create_transfer_web(
         db, settings, request,
         command="transfer.create",
         payload=payload,
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.post("/credit-purchases")
+def create_credit_purchase_web(
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    payload = dict(body.payload)
+    payload.setdefault("id", str(uuid.uuid4()))
+    return _execute_web_command(
+        db, settings, request,
+        command="creditPurchase.create",
+        payload=payload,
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.put("/credit-purchases/{purchase_id}")
+def update_credit_purchase_web(
+    purchase_id: str,
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    return _execute_web_command(
+        db, settings, request,
+        command="creditPurchase.update",
+        payload={**body.payload, "id": purchase_id},
         expected_revisions=[r.model_dump() for r in body.expectedRevisions],
         operation_id=body.operationId,
         idempotency_key=idempotency_key,
@@ -1520,25 +1562,134 @@ def list_invoices_web(
     }
 
 
+def _serialize_credit_purchase_summary(
+    ps: Any,
+    *,
+    revs: dict[tuple[str, str], str],
+    inv_summaries_by_id: dict[str, Any],
+    as_of_date: date,
+) -> dict[str, Any]:
+    p = ps.purchase
+    amounts = [it.installment.amount_cents for it in ps.installments]
+    return {
+        "id": p.id,
+        "revision": revs.get(("credit_purchase", p.id), "1"),
+        "cardId": p.card_id,
+        "categoryId": p.category_id,
+        "description": p.description,
+        "detail": p.detail,
+        "totalCents": str(p.total_cents),
+        "date": p.date.isoformat(),
+        "time": fmt_time(p.time),
+        "installmentCount": p.installment_count,
+        "firstCycle": str(p.first_cycle),
+        "historicalPaidCount": p.historical_paid_count,
+        "note": p.note,
+        "createdAt": fmt_utc(p.created_at),
+        "updatedAt": fmt_utc(p.updated_at),
+        "adjustmentCents": str(ps.adjustment_cents),
+        "netTotalCents": str(ps.net_total_cents),
+        "paidCents": str(ps.paid_cents),
+        "remainingCents": str(ps.remaining_cents),
+        "paidInstallmentCount": ps.paid_installment_count,
+        "hasCashPayments": ps.has_cash_payments,
+        "hasCustomInstallments": is_custom_installment_distribution(p.total_cents, amounts),
+        "installments": [
+            {
+                "id": it.installment.id,
+                "revision": revs.get(("credit_installment", it.installment.id), "1"),
+                "sequence": it.installment.sequence,
+                "invoiceId": it.invoice.id,
+                "invoiceCycle": str(it.invoice.cycle),
+                "closingDate": it.invoice.closing_date.isoformat(),
+                "dueDate": it.invoice.due_date.isoformat(),
+                "invoiceStatus": (
+                    inv_summaries_by_id[it.invoice.id].status.value
+                    if it.invoice.id in inv_summaries_by_id
+                    else "OPEN"
+                ),
+                "isInvoiceClosed": it.invoice.closing_date <= as_of_date,
+                "amountCents": str(it.installment.amount_cents),
+                "historicalPaidCents": str(it.installment.historical_paid_cents),
+                "isHistoricalPaid": it.installment.historical_paid_cents > 0,
+                "adjustedCents": str(it.adjusted_cents),
+                "netAmountCents": str(it.net_amount_cents),
+                "allocatedPaidCents": str(it.allocated_paid_cents),
+                "totalPaidCents": str(it.total_paid_cents),
+                "remainingCents": str(it.remaining_cents),
+                "hasCashPayments": it.allocated_paid_cents > 0,
+                "hasAdjustments": it.adjusted_cents > 0,
+                "invoiceHasCashPayments": (
+                    inv_summaries_by_id[it.invoice.id].cash_paid_cents > 0
+                    if it.invoice.id in inv_summaries_by_id
+                    else False
+                ),
+            }
+            for it in ps.installments
+        ],
+    }
+
+
 @router.get("/credit-purchases")
 def list_credit_purchases_web(
     cardId: str | None = Query(default=None),
-    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session),
+    asOfDate: date | None = Query(default=None),
+    auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> dict[str, Any]:
+    owner, _session = auth
+    today = _owner_today(owner, asOfDate)
     state = ensure_dataset_state(db, settings)
     revs = _revisions_map(db, state.dataset_id)
-    stmt = select(CreditPurchaseRecord).order_by(CreditPurchaseRecord.date.desc(), CreditPurchaseRecord.created_at.desc())
+    snap = load_consistent_snapshot(db)
+    inv_summaries_by_id = {
+        inv.invoice.id: inv for inv in CreditCardEngine.build_invoice_summaries(snap, today)
+    }
+    purchases = CreditCardEngine.build_purchase_summaries(snap, today)
     if cardId is not None:
-        stmt = stmt.where(CreditPurchaseRecord.card_id == cardId)
-    rows = db.scalars(stmt).all()
+        purchases = [ps for ps in purchases if ps.purchase.card_id == cardId]
     return {
         "items": [
-            {**serialize_entity("credit_purchase", r), "revision": revs.get(("credit_purchase", r.id), "1")}
-            for r in rows
+            _serialize_credit_purchase_summary(
+                ps,
+                revs=revs,
+                inv_summaries_by_id=inv_summaries_by_id,
+                as_of_date=today,
+            )
+            for ps in purchases
         ]
     }
+
+
+@router.get("/credit-purchases/{purchase_id}")
+def get_credit_purchase_web(
+    purchase_id: str,
+    asOfDate: date | None = Query(default=None),
+    auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    owner, _session = auth
+    today = _owner_today(owner, asOfDate)
+    state = ensure_dataset_state(db, settings)
+    revs = _revisions_map(db, state.dataset_id)
+    snap = load_consistent_snapshot(db)
+    inv_summaries_by_id = {
+        inv.invoice.id: inv for inv in CreditCardEngine.build_invoice_summaries(snap, today)
+    }
+    ps = next(
+        (item for item in CreditCardEngine.build_purchase_summaries(snap, today) if item.purchase.id == purchase_id),
+        None,
+    )
+    if ps is None:
+        raise AppError(status_code=404, code="PURCHASE_NOT_FOUND", message="Compra no cartão não encontrada.")
+    return _serialize_credit_purchase_summary(
+        ps,
+        revs=revs,
+        inv_summaries_by_id=inv_summaries_by_id,
+        as_of_date=today,
+    )
 
 
 @router.get("/loans")

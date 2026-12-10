@@ -18,7 +18,7 @@ from app.domain.finance.models import (
     InvoiceAllocation,
     InvoicePayment,
 )
-from app.domain.money import calculate_percentage, split_installments
+from app.domain.money import calculate_percentage, split_installments, validate_installment_amounts
 
 
 @dataclass(frozen=True)
@@ -130,8 +130,13 @@ class CreditCardEngine:
         closing_day: int,
         due_day: int,
         historical_paid_count: int = 0,
+        installment_amounts_cents: list[int] | None = None,
     ) -> list[InstallmentPreviewItem]:
-        amounts = split_installments(total_cents, installment_count)
+        amounts = (
+            validate_installment_amounts(total_cents, installment_count, installment_amounts_cents)
+            if installment_amounts_cents is not None
+            else split_installments(total_cents, installment_count)
+        )
         safe_historical = max(0, min(historical_paid_count, installment_count))
         result: list[InstallmentPreviewItem] = []
         for idx, amount in enumerate(amounts):

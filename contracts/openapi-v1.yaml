@@ -183,6 +183,11 @@ components:
           type: boolean
         currentCursor:
           $ref: "#/components/schemas/DecimalRevisionString"
+        capabilities:
+          type: array
+          items:
+            type: string
+          example: ["credit_purchase.custom_installments.v1", "recurring.calendar_policy.v1"]
 
     SessionStatusResponse:
       type: object
@@ -333,6 +338,11 @@ components:
         schemaVersion:
           type: integer
           example: 1
+        capabilities:
+          type: array
+          items:
+            type: string
+          example: ["credit_purchase.custom_installments.v1", "recurring.calendar_policy.v1"]
 
     DeviceSummary:
       type: object
@@ -390,6 +400,11 @@ components:
           $ref: "#/components/schemas/DecimalRevisionString"
         serverTimeUtc:
           $ref: "#/components/schemas/UtcTimestamp"
+        capabilities:
+          type: array
+          items:
+            type: string
+          example: ["credit_purchase.custom_installments.v1", "recurring.calendar_policy.v1"]
 
     ExpectedRevision:
       type: object
@@ -1307,6 +1322,62 @@ paths:
       responses:
         "200":
           description: Lista de faturas
+
+  /credit-purchases:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Lista compras no cartão com parcelas detalhadas, sinalização hasCustomInstallments e proteções financeiras
+      parameters:
+        - name: cardId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: asOfDate
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Lista detalhada de compras e parcelas
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Cria compra no cartão via creditPurchase.create + journal (com suporte a installmentAmountsCents)
+      responses:
+        "200":
+          description: Compra, faturas e parcelas criadas em commit único
+
+  /credit-purchases/{purchaseId}:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Retorna detalhe completo de compra no cartão e suas parcelas persistidas
+      parameters:
+        - name: purchaseId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: asOfDate
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Detalhe da compra no cartão
+    put:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Atualiza compra no cartão via creditPurchase.update + journal (in-place quando valores alteram sem mudança estrutural)
+      parameters:
+        - name: purchaseId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Compra e parcelas atualizadas
 
   /loans:
     get:

@@ -29,7 +29,7 @@ from app.application.device_service import (
     revoke_device,
     revoke_pairing_code,
 )
-from app.core.config import Settings
+from app.core.config import SERVER_CAPABILITIES, Settings
 from app.core.errors import AppError
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import ensure_utc, utc_now
@@ -162,6 +162,7 @@ def post_pair_device(
         epoch=dataset.epoch,
         protocolVersion=dataset.protocol_version,
         schemaVersion=dataset.schema_version,
+        capabilities=list(SERVER_CAPABILITIES),
     )
 
 

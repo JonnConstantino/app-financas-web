@@ -6,6 +6,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+SERVER_CAPABILITIES: tuple[str, ...] = (
+    "credit_purchase.custom_installments.v1",
+    "recurring.calendar_policy.v1",
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(

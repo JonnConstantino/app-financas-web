@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, CreditCard, DollarSign, Edit2, Plus, RotateCcw, ShoppingBag, Trash2 } from "lucide-react";
 
@@ -6,6 +6,7 @@ import {
   financeApi,
   invalidateAllFinancialQueries,
   type CreditCardItem,
+  type CreditPurchaseItem,
   type InvoiceItemDetail,
   type InvoiceSummaryItem,
 } from "../../api/financeApi";
@@ -38,6 +39,10 @@ import {
   splitInstallmentsCents,
   todayIsoLocal,
 } from "../../lib/money";
+import {
+  InstallmentCustomizationPanel,
+  buildInstallmentRowsMeta,
+} from "./InstallmentCustomizationPanel";
 
 const STATUS_BADGE: Record<InvoiceSummaryItem["status"], { label: string; tone: "neutral" | "success" | "danger" | "warning" | "info" }> = {
   OPEN: { label: "Aberta", tone: "info" },
@@ -64,8 +69,9 @@ export function CreditCardsPage() {
   const [cardDueDay, setCardDueDay] = useState("15");
   const [cardColor, setCardColor] = useState("#7c3aed");
 
-  // Purchase modal
+  // Purchase modal (create + edit)
   const [purchaseModalOpen, setPurchaseModalOpen] = useState(false);
+  const [editingPurchase, setEditingPurchase] = useState<CreditPurchaseItem | null>(null);
   const [pCardId, setPCardId] = useState("");
   const [pCatId, setPCatId] = useState("");
   const [pDesc, setPDesc] = useState("");
@@ -75,6 +81,13 @@ export function CreditCardsPage() {
   const [pFirstCycle, setPFirstCycle] = useState(currentYearMonth());
   const [pHistPaid, setPHistPaid] = useState("0");
   const [pNote, setPNote] = useState("");
+  const [customizeInstallments, setCustomizeInstallments] = useState(false);
+  const [installmentInputs, setInstallmentInputs] = useState<string[]>([]);
+  const [pinnedIndexes, setPinnedIndexes] = useState<Set<number>>(new Set());
+  const [confirmHistoricalPaid, setConfirmHistoricalPaid] = useState(false);
+  const [confirmClosedInvoice, setConfirmClosedInvoice] = useState(false);
+  const [purchaseFormError, setPurchaseFormError] = useState<string | null>(null);
+  const [purchaseSubmitOpId, setPurchaseSubmitOpId] = useState<string>(() => newClientUuid());
 
   // Invoice payment modal
   const [payInvoice, setPayInvoice] = useState<InvoiceSummaryItem | null>(null);
@@ -96,17 +109,23 @@ export function CreditCardsPage() {
     queryKey: ["invoices", selectedCardId],
     queryFn: () => financeApi.listInvoices(selectedCardId || undefined),
   });
+  const purchasesQuery = useQuery({
+    queryKey: ["credit-purchases", selectedCardId],
+    queryFn: () => financeApi.listCreditPurchases(selectedCardId || undefined),
+  });
 
   const commandMutation = useMutation({
     mutationFn: ({
       command,
       payload,
       revs,
+      operationId,
     }: {
       command: string;
       payload: Record<string, unknown>;
       revs?: Array<{ type: string; id: string; revision: string }>;
-    }) => financeApi.executeCommand(command, payload, revs ?? []),
+      operationId?: string;
+    }) => financeApi.executeCommand(command, payload, revs ?? [], operationId),
     onSuccess: async (res) => {
       setError(null);
       await invalidateAllFinancialQueries(queryClient);
@@ -115,6 +134,7 @@ export function CreditCardsPage() {
     onError: (err) => {
       setSuccess(null);
       setError(err);
+      setPurchaseSubmitOpId(newClientUuid());
     },
   });
 
@@ -126,7 +146,10 @@ export function CreditCardsPage() {
   const catMap = new Map((catsQuery.data?.items ?? []).map((c) => [c.id, c]));
   const cards = cardsQuery.data?.items ?? [];
   const activeCards = cards.filter((c) => !c.archived);
+  const cardMap = new Map(cards.map((c) => [c.id, c]));
   const invoices = invoicesQuery.data?.items ?? [];
+  const purchases = purchasesQuery.data?.items ?? [];
+  const purchaseMap = new Map(purchases.map((p) => [p.id, p]));
 
   const openNewCard = () => {
     setEditingCard(null);
@@ -152,6 +175,7 @@ export function CreditCardsPage() {
 
   const submitCard = (e: FormEvent) => {
     e.preventDefault();
+    if (commandMutation.isPending) return;
     const limitCents = cardLimit.trim()
       ? parseBrlToCentsString(cardLimit, { allowNegative: false, allowZero: false })
       : null;
@@ -183,6 +207,7 @@ export function CreditCardsPage() {
   };
 
   const openNewPurchase = () => {
+    setEditingPurchase(null);
     setPCardId(selectedCardId || activeCards[0]?.id || "");
     setPCatId(expenseCats[0]?.id ?? "");
     setPDesc("");
@@ -192,47 +217,398 @@ export function CreditCardsPage() {
     setPFirstCycle(currentYearMonth());
     setPHistPaid("0");
     setPNote("");
+    setCustomizeInstallments(false);
+    setInstallmentInputs([]);
+    setPinnedIndexes(new Set());
+    setConfirmHistoricalPaid(false);
+    setConfirmClosedInvoice(false);
+    setPurchaseFormError(null);
+    setPurchaseSubmitOpId(newClientUuid());
+    setPurchaseModalOpen(true);
+  };
+
+  const openEditPurchase = (purchase: CreditPurchaseItem) => {
+    const persistedOrdered = [...purchase.installments].sort((a, b) => a.sequence - b.sequence);
+    setEditingPurchase(purchase);
+    setPCardId(purchase.cardId);
+    setPCatId(purchase.categoryId);
+    setPDesc(purchase.description);
+    setPTotal(centsToInputValue(purchase.totalCents));
+    setPDate(purchase.date);
+    setPCount(String(purchase.installmentCount));
+    setPFirstCycle(purchase.firstCycle);
+    setPHistPaid(String(purchase.historicalPaidCount));
+    setPNote(purchase.note ?? "");
+    setInstallmentInputs(persistedOrdered.map((inst) => centsToInputValue(inst.amountCents)));
+    setCustomizeInstallments(purchase.hasCustomInstallments);
+    setPinnedIndexes(new Set());
+    setConfirmHistoricalPaid(false);
+    setConfirmClosedInvoice(false);
+    setPurchaseFormError(null);
+    setPurchaseSubmitOpId(newClientUuid());
     setPurchaseModalOpen(true);
   };
 
   const parsedPTotal = parseBrlToCentsString(pTotal, { allowNegative: false, allowZero: false });
   const parsedPCount = Math.max(1, Math.min(120, Number.parseInt(pCount, 10) || 1));
+  const parsedPHistPaid = Math.max(0, Math.min(parsedPCount, Number.parseInt(pHistPaid, 10) || 0));
   const installmentPreview = parsedPTotal ? splitInstallmentsCents(parsedPTotal, parsedPCount) : [];
+
+  const purchaseHasLockedInvoices = Boolean(
+    editingPurchase &&
+      (editingPurchase.hasCashPayments ||
+        editingPurchase.installments.some((inst) => inst.invoiceHasCashPayments)),
+  );
+
+  const isStructuralEdit = Boolean(
+    editingPurchase &&
+      (pCardId !== editingPurchase.cardId ||
+        parsedPCount !== editingPurchase.installmentCount ||
+        pFirstCycle !== editingPurchase.firstCycle ||
+        parsedPHistPaid !== editingPurchase.historicalPaidCount),
+  );
+
+  const installmentRowsMeta = useMemo(
+    () =>
+      buildInstallmentRowsMeta({
+        count: parsedPCount,
+        firstCycle: /^\d{4}-(0[1-9]|1[0-2])$/.test(pFirstCycle) ? pFirstCycle : currentYearMonth(),
+        historicalPaidCount: parsedPHistPaid,
+        persistedInstallments: editingPurchase?.installments,
+        isStructuralChange: isStructuralEdit,
+      }),
+    [parsedPCount, pFirstCycle, parsedPHistPaid, editingPurchase, isStructuralEdit],
+  );
+
+  const parsedCustomAmounts = useMemo(
+    () =>
+      installmentInputs.map((raw) =>
+        parseBrlToCentsString(raw, { allowNegative: false, allowZero: false }),
+      ),
+    [installmentInputs],
+  );
+
+  const customValidation = useMemo(() => {
+    if (!parsedPTotal) {
+      return {
+        canSubmit: false,
+        reason: "Informe um valor total positivo válido.",
+        parsedStrings: [] as string[],
+        needsHistoricalConfirm: false,
+        needsClosedConfirm: false,
+      };
+    }
+
+    if (!customizeInstallments) {
+      const targetStrings =
+        editingPurchase && !isStructuralEdit && parsedPTotal === editingPurchase.totalCents
+          ? [...editingPurchase.installments].sort((a, b) => a.sequence - b.sequence).map((i) => i.amountCents)
+          : splitInstallmentsCents(parsedPTotal, parsedPCount);
+
+      const persistedOrdered = editingPurchase
+        ? [...editingPurchase.installments].sort((a, b) => a.sequence - b.sequence)
+        : [];
+      const needsHistoricalConfirm = Boolean(
+        editingPurchase &&
+          (isStructuralEdit
+            ? persistedOrdered.some((inst) => parseCentsBigInt(inst.historicalPaidCents) > 0n)
+            : persistedOrdered.some(
+                (inst, idx) =>
+                  parseCentsBigInt(inst.historicalPaidCents) > 0n &&
+                  targetStrings[idx] !== inst.amountCents,
+              )),
+      );
+      if (needsHistoricalConfirm && !confirmHistoricalPaid) {
+        return {
+          canSubmit: false,
+          reason: "Confirme a alteração das parcelas quitadas historicamente.",
+          parsedStrings: targetStrings,
+          needsHistoricalConfirm: true,
+          needsClosedConfirm: false,
+        };
+      }
+      const needsClosedConfirm = Boolean(
+        editingPurchase &&
+          (isStructuralEdit
+            ? persistedOrdered.some((inst) => !inst.isHistoricalPaid && inst.isInvoiceClosed)
+            : persistedOrdered.some(
+                (inst, idx) =>
+                  !inst.isHistoricalPaid &&
+                  inst.isInvoiceClosed &&
+                  !inst.hasCashPayments &&
+                  !inst.invoiceHasCashPayments &&
+                  targetStrings[idx] !== inst.amountCents,
+              )),
+      );
+      if (needsClosedConfirm && !confirmClosedInvoice) {
+        return {
+          canSubmit: false,
+          reason: "Confirme a alteração de parcela(s) em fatura já fechada.",
+          parsedStrings: targetStrings,
+          needsHistoricalConfirm,
+          needsClosedConfirm: true,
+        };
+      }
+      return {
+        canSubmit: true,
+        reason: null,
+        parsedStrings: targetStrings,
+        needsHistoricalConfirm,
+        needsClosedConfirm,
+      };
+    }
+
+    if (parsedCustomAmounts.length !== parsedPCount || parsedCustomAmounts.some((v) => v === null)) {
+      return {
+        canSubmit: false,
+        reason: "Todas as parcelas devem possuir valor positivo válido em reais.",
+        parsedStrings: [] as string[],
+        needsHistoricalConfirm: false,
+        needsClosedConfirm: false,
+      };
+    }
+    const parsedStrings = parsedCustomAmounts as string[];
+    const sum = parsedStrings.reduce((acc, v) => acc + parseCentsBigInt(v), 0n);
+    if (sum !== parseCentsBigInt(parsedPTotal)) {
+      return {
+        canSubmit: false,
+        reason: "A soma das parcelas diverge do valor total da compra. Ajuste os valores ou confirme o ajuste do total.",
+        parsedStrings,
+        needsHistoricalConfirm: false,
+        needsClosedConfirm: false,
+      };
+    }
+    const adjViolation = installmentRowsMeta.some(
+      (meta, idx) =>
+        parseCentsBigInt(meta.adjustedCents) > 0n &&
+        parseCentsBigInt(parsedStrings[idx]!) < parseCentsBigInt(meta.adjustedCents),
+    );
+    if (adjViolation) {
+      return {
+        canSubmit: false,
+        reason: "Há parcela com valor inferior ao estorno já registrado.",
+        parsedStrings,
+        needsHistoricalConfirm: false,
+        needsClosedConfirm: false,
+      };
+    }
+    const persistedOrdered = editingPurchase
+      ? [...editingPurchase.installments].sort((a, b) => a.sequence - b.sequence)
+      : [];
+    const needsHistoricalConfirm = isStructuralEdit
+      ? persistedOrdered.some((inst) => parseCentsBigInt(inst.historicalPaidCents) > 0n)
+      : installmentRowsMeta.some(
+          (meta, idx) =>
+            meta.isHistoricalPaid &&
+            meta.persistedAmountCents &&
+            parsedStrings[idx] !== meta.persistedAmountCents,
+        );
+    if (needsHistoricalConfirm && !confirmHistoricalPaid) {
+      return {
+        canSubmit: false,
+        reason: "Confirme a alteração das parcelas quitadas historicamente.",
+        parsedStrings,
+        needsHistoricalConfirm: true,
+        needsClosedConfirm: false,
+      };
+    }
+    const needsClosedConfirm = isStructuralEdit
+      ? persistedOrdered.some((inst) => !inst.isHistoricalPaid && inst.isInvoiceClosed)
+      : installmentRowsMeta.some(
+          (meta, idx) =>
+            !meta.isHistoricalPaid &&
+            meta.isInvoiceClosed &&
+            !meta.protectionReason &&
+            meta.persistedAmountCents &&
+            parsedStrings[idx] !== meta.persistedAmountCents,
+        );
+    if (needsClosedConfirm && !confirmClosedInvoice) {
+      return {
+        canSubmit: false,
+        reason: "Confirme a alteração de parcela(s) em fatura já fechada.",
+        parsedStrings,
+        needsHistoricalConfirm,
+        needsClosedConfirm: true,
+      };
+    }
+    return {
+      canSubmit: true,
+      reason: null,
+      parsedStrings,
+      needsHistoricalConfirm,
+      needsClosedConfirm,
+    };
+  }, [
+    customizeInstallments,
+    parsedPTotal,
+    parsedCustomAmounts,
+    parsedPCount,
+    installmentRowsMeta,
+    editingPurchase,
+    isStructuralEdit,
+    confirmHistoricalPaid,
+    confirmClosedInvoice,
+  ]);
+
+  const handleToggleCustomize = (checked: boolean) => {
+    setPurchaseFormError(null);
+    if (checked) {
+      if (editingPurchase && !isStructuralEdit && installmentInputs.length === parsedPCount) {
+        setCustomizeInstallments(true);
+        return;
+      }
+      if (parsedPTotal) {
+        setInstallmentInputs(splitInstallmentsCents(parsedPTotal, parsedPCount).map(centsToInputValue));
+      } else {
+        setInstallmentInputs(Array.from({ length: parsedPCount }, () => ""));
+      }
+      setCustomizeInstallments(true);
+    } else {
+      if (editingPurchase?.hasCustomInstallments && !isStructuralEdit) {
+        setPurchaseFormError(
+          "Esta compra possui valores personalizados. Use 'Restaurar distribuição automática' para voltar ao rateio padrão.",
+        );
+        return;
+      }
+      setCustomizeInstallments(false);
+    }
+  };
+
+  const handlePurchaseCountChange = (rawValue: string) => {
+    setPCount(rawValue);
+    const nextCount = Math.max(1, Math.min(120, Number.parseInt(rawValue, 10) || 1));
+    if (customizeInstallments) {
+      setInstallmentInputs((prev) => {
+        if (prev.length === nextCount) return prev;
+        if (prev.length > nextCount) return prev.slice(0, nextCount);
+        const extra = Array.from({ length: nextCount - prev.length }, () => "0,01");
+        return [...prev, ...extra];
+      });
+      setPinnedIndexes((prev) => new Set([...prev].filter((idx) => idx < nextCount)));
+    }
+  };
 
   const submitPurchase = (e: FormEvent) => {
     e.preventDefault();
+    if (commandMutation.isPending) return;
+    setPurchaseFormError(null);
     if (!parsedPTotal) {
-      setError(new Error("Informe um valor total positivo válido."));
+      setPurchaseFormError("Informe um valor total positivo válido.");
+      return;
+    }
+    if (!customValidation.canSubmit) {
+      setPurchaseFormError(customValidation.reason ?? "Corrija os valores das parcelas antes de salvar.");
       return;
     }
     const card = cards.find((c) => c.id === pCardId);
     const cat = catMap.get(pCatId);
-    const installmentIds = Array.from({ length: parsedPCount }, () => newClientUuid());
-    const invoiceCandidates = Array.from({ length: parsedPCount }, (_, idx) => ({
-      cycle: shiftYearMonth(pFirstCycle, idx),
-      id: newClientUuid(),
-    }));
+
+    if (!editingPurchase) {
+      const installmentIds = Array.from({ length: parsedPCount }, () => newClientUuid());
+      const invoiceCandidates = Array.from({ length: parsedPCount }, (_, idx) => ({
+        cycle: shiftYearMonth(pFirstCycle, idx),
+        id: newClientUuid(),
+      }));
+      commandMutation.mutate(
+        {
+          command: "creditPurchase.create",
+          operationId: purchaseSubmitOpId,
+          payload: {
+            id: newClientUuid(),
+            cardId: pCardId,
+            categoryId: pCatId,
+            description: pDesc.trim(),
+            totalCents: parsedPTotal,
+            date: pDate,
+            installmentCount: parsedPCount,
+            firstCycle: pFirstCycle,
+            historicalPaidCount: parsedPHistPaid,
+            promoteDetailToCategory: false,
+            note: pNote.trim() || null,
+            installmentIds,
+            invoiceCandidates,
+            ...(customizeInstallments ? { installmentAmountsCents: customValidation.parsedStrings } : {}),
+          },
+          revs: [
+            ...(card ? [{ type: "credit_card", id: card.id, revision: card.revision }] : []),
+            ...(cat ? [{ type: "category", id: cat.id, revision: cat.revision }] : []),
+          ],
+        },
+        { onSuccess: () => setPurchaseModalOpen(false) },
+      );
+      return;
+    }
+
+    const persistedOrdered = [...editingPurchase.installments].sort((a, b) => a.sequence - b.sequence);
+    const persistedAmounts = persistedOrdered.map((i) => i.amountCents);
+    const totalChanged = parsedPTotal !== editingPurchase.totalCents;
+    const amountsChanged =
+      isStructuralEdit ||
+      totalChanged ||
+      (customizeInstallments &&
+        customValidation.parsedStrings.some((amt, idx) => amt !== persistedAmounts[idx]));
+
+    const shouldSendCustomAmounts =
+      (customizeInstallments && amountsChanged) ||
+      (editingPurchase.hasCustomInstallments && !customizeInstallments && (isStructuralEdit || totalChanged));
+
+    const payload: Record<string, unknown> = {
+      id: editingPurchase.id,
+      cardId: pCardId,
+      categoryId: pCatId,
+      description: pDesc.trim(),
+      totalCents: parsedPTotal,
+      date: pDate,
+      installmentCount: parsedPCount,
+      firstCycle: pFirstCycle,
+      historicalPaidCount: parsedPHistPaid,
+      promoteDetailToCategory: false,
+      note: pNote.trim() || null,
+    };
+
+    if (isStructuralEdit) {
+      payload.installmentIds = Array.from({ length: parsedPCount }, () => newClientUuid());
+      payload.invoiceCandidates = Array.from({ length: parsedPCount }, (_, idx) => ({
+        cycle: shiftYearMonth(pFirstCycle, idx),
+        id: newClientUuid(),
+      }));
+    }
+    if (shouldSendCustomAmounts) {
+      payload.installmentAmountsCents = customValidation.parsedStrings;
+    }
+    if (customValidation.needsHistoricalConfirm && confirmHistoricalPaid) {
+      payload.confirmHistoricalPaidAdjustment = true;
+    }
+    if (customValidation.needsClosedConfirm && confirmClosedInvoice) {
+      payload.confirmClosedInvoiceAdjustment = true;
+    }
+
+    const instRevs = isStructuralEdit
+      ? persistedOrdered.map((inst) => ({
+          type: "credit_installment",
+          id: inst.id,
+          revision: inst.revision,
+        }))
+      : amountsChanged
+        ? persistedOrdered
+            .filter((inst, idx) => customValidation.parsedStrings[idx] !== inst.amountCents)
+            .map((inst) => ({
+              type: "credit_installment",
+              id: inst.id,
+              revision: inst.revision,
+            }))
+        : [];
+
     commandMutation.mutate(
       {
-        command: "creditPurchase.create",
-        payload: {
-          id: newClientUuid(),
-          cardId: pCardId,
-          categoryId: pCatId,
-          description: pDesc.trim(),
-          totalCents: parsedPTotal,
-          date: pDate,
-          installmentCount: parsedPCount,
-          firstCycle: pFirstCycle,
-          historicalPaidCount: Math.max(0, Number.parseInt(pHistPaid, 10) || 0),
-          promoteDetailToCategory: false,
-          note: pNote.trim() || null,
-          installmentIds,
-          invoiceCandidates,
-        },
+        command: "creditPurchase.update",
+        operationId: purchaseSubmitOpId,
+        payload,
         revs: [
+          { type: "credit_purchase", id: editingPurchase.id, revision: editingPurchase.revision },
           ...(card ? [{ type: "credit_card", id: card.id, revision: card.revision }] : []),
           ...(cat ? [{ type: "category", id: cat.id, revision: cat.revision }] : []),
+          ...instRevs,
         ],
       },
       { onSuccess: () => setPurchaseModalOpen(false) },
@@ -241,6 +617,7 @@ export function CreditCardsPage() {
 
   const submitPayInvoice = (e: FormEvent) => {
     e.preventDefault();
+    if (commandMutation.isPending) return;
     if (!payInvoice) return;
     const cents = parseBrlToCentsString(payAmount, { allowNegative: false, allowZero: false });
     if (!cents) {
@@ -271,6 +648,7 @@ export function CreditCardsPage() {
 
   const submitRefund = (e: FormEvent) => {
     e.preventDefault();
+    if (commandMutation.isPending) return;
     if (!refundTarget) return;
     const cents = parseBrlToCentsString(refundAmount, { allowNegative: false, allowZero: false });
     if (!cents) {
@@ -512,6 +890,16 @@ export function CreditCardsPage() {
                               </td>
                               <td className="py-2 text-right">
                                 <div className="inline-flex gap-1">
+                                  {purchaseMap.get(it.purchaseId) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditPurchase(purchaseMap.get(it.purchaseId)!)}
+                                      className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                                      aria-label={`Editar compra ${it.description}`}
+                                    >
+                                      Editar
+                                    </button>
+                                  )}
                                   {parseCentsBigInt(it.remainingCents) > 0n && parseCentsBigInt(inv.remainingCents) > 0n && (
                                     <button
                                       type="button"
@@ -591,6 +979,84 @@ export function CreditCardsPage() {
         )}
       </section>
 
+      {/* Credit Purchases section */}
+      {purchases.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+            Compras no cartão ({purchases.length})
+          </h2>
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <table className="w-full min-w-[640px] text-left text-xs">
+              <thead className="border-b border-slate-100 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-slate-800/50">
+                <tr>
+                  <th className="px-4 py-2.5">Compra</th>
+                  <th className="px-4 py-2.5">Cartão</th>
+                  <th className="px-4 py-2.5">Data</th>
+                  <th className="px-4 py-2.5">Parcelamento</th>
+                  <th className="px-4 py-2.5 text-right">Total</th>
+                  <th className="px-4 py-2.5 text-right">Em aberto</th>
+                  <th className="px-4 py-2.5 text-right">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {purchases.map((p) => (
+                  <tr key={p.id}>
+                    <td className="px-4 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">{p.description}</span>
+                        {p.hasCustomInstallments && <Badge tone="info">Parcelas personalizadas</Badge>}
+                        {p.hasCashPayments && <Badge tone="success">Com pagamento</Badge>}
+                      </div>
+                      <span className="text-[11px] text-slate-500">
+                        {catMap.get(p.categoryId)?.name ?? "Categoria"}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5">{cardMap.get(p.cardId)?.name ?? "Cartão"}</td>
+                    <td className="px-4 py-2.5 tabular-nums">{formatDateBr(p.date)}</td>
+                    <td className="px-4 py-2.5 tabular-nums">
+                      {p.installmentCount}x · {formatYearMonthPt(p.firstCycle)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-semibold tabular-nums">
+                      {formatCentsBrl(p.totalCents, hideValues)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right tabular-nums text-rose-600 dark:text-rose-400">
+                      {formatCentsBrl(p.remainingCents, hideValues)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditPurchase(p)}
+                          className="rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                          aria-label={`Editar compra ${p.description}`}
+                        >
+                          <Edit2 className="inline h-3 w-3 mr-1" aria-hidden="true" />
+                          Editar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            commandMutation.mutate({
+                              command: "creditPurchase.delete",
+                              payload: { id: p.id },
+                              revs: [{ type: "credit_purchase", id: p.id, revision: p.revision }],
+                            })
+                          }
+                          className="rounded-lg p-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                          aria-label={`Excluir compra ${p.description}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {/* Card Modal */}
       <Modal open={cardModalOpen} title={editingCard ? "Editar cartão" : "Novo cartão de crédito"} onClose={() => setCardModalOpen(false)}>
         <form onSubmit={submitCard} className="space-y-4">
@@ -632,15 +1098,34 @@ export function CreditCardsPage() {
       </Modal>
 
       {/* Purchase Modal */}
-      <Modal open={purchaseModalOpen} title="Nova compra no cartão de crédito" onClose={() => setPurchaseModalOpen(false)} wide>
+      <Modal
+        open={purchaseModalOpen}
+        title={editingPurchase ? "Editar compra no cartão de crédito" : "Nova compra no cartão de crédito"}
+        onClose={() => setPurchaseModalOpen(false)}
+        wide
+      >
         <form onSubmit={submitPurchase} className="space-y-4">
+          {purchaseHasLockedInvoices && (
+            <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+              Esta compra possui pagamentos de fatura vinculados em uma ou mais faturas. Cartão, quantidade de parcelas, 1ª fatura e parcelas históricas não podem ser alterados; apenas parcelas em faturas sem pagamento podem ser ajustadas.
+            </p>
+          )}
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label htmlFor="cp-card" className={labelCls}>Cartão</label>
-              <select id="cp-card" required value={pCardId} onChange={(e) => setPCardId(e.target.value)} className={inputCls}>
-                {activeCards.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
-                ))}
+              <select
+                id="cp-card"
+                required
+                disabled={purchaseHasLockedInvoices}
+                value={pCardId}
+                onChange={(e) => setPCardId(e.target.value)}
+                className={inputCls}
+              >
+                {cards
+                  .filter((c) => !c.archived || c.id === pCardId)
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
               </select>
             </div>
             <div>
@@ -667,17 +1152,44 @@ export function CreditCardsPage() {
             </div>
             <div>
               <label htmlFor="cp-count" className={labelCls}>Parcelas</label>
-              <input id="cp-count" type="number" min={1} max={120} required value={pCount} onChange={(e) => setPCount(e.target.value)} className={inputCls} />
+              <input
+                id="cp-count"
+                type="number"
+                min={1}
+                max={120}
+                required
+                disabled={purchaseHasLockedInvoices}
+                value={pCount}
+                onChange={(e) => handlePurchaseCountChange(e.target.value)}
+                className={inputCls}
+              />
             </div>
             <div>
               <label htmlFor="cp-cycle" className={labelCls}>1ª fatura (YYYY-MM)</label>
-              <input id="cp-cycle" required pattern="\d{4}-(0[1-9]|1[0-2])" value={pFirstCycle} onChange={(e) => setPFirstCycle(e.target.value)} className={inputCls} />
+              <input
+                id="cp-cycle"
+                required
+                disabled={purchaseHasLockedInvoices}
+                pattern="\d{4}-(0[1-9]|1[0-2])"
+                value={pFirstCycle}
+                onChange={(e) => setPFirstCycle(e.target.value)}
+                className={inputCls}
+              />
             </div>
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label htmlFor="cp-hist" className={labelCls}>Parcelas já pagas historicamente</label>
-              <input id="cp-hist" type="number" min={0} max={parsedPCount} value={pHistPaid} onChange={(e) => setPHistPaid(e.target.value)} className={inputCls} />
+              <input
+                id="cp-hist"
+                type="number"
+                min={0}
+                max={parsedPCount}
+                disabled={purchaseHasLockedInvoices}
+                value={pHistPaid}
+                onChange={(e) => setPHistPaid(e.target.value)}
+                className={inputCls}
+              />
             </div>
             <div>
               <label htmlFor="cp-note" className={labelCls}>Observação</label>
@@ -685,23 +1197,117 @@ export function CreditCardsPage() {
             </div>
           </div>
 
-          {installmentPreview.length > 0 && (
-            <div className="rounded-xl bg-slate-50 p-3 text-xs dark:bg-slate-800/60">
-              <p className="mb-1.5 font-semibold">Prévia determinística de parcelas (centavos exatos):</p>
-              <div className="flex flex-wrap gap-2">
-                {installmentPreview.slice(0, 12).map((amt, idx) => (
-                  <span key={idx} className="rounded-lg bg-white px-2 py-1 tabular-nums shadow-xs dark:bg-slate-900">
-                    {idx + 1}x ({shiftYearMonth(pFirstCycle, idx)}): {formatCentsBrl(amt, hideValues)}
-                  </span>
-                ))}
-                {installmentPreview.length > 12 && <span>+{installmentPreview.length - 12} parcela(s)</span>}
-              </div>
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-700">
+            <label className="flex cursor-pointer items-center gap-2 font-semibold text-slate-800 dark:text-slate-100">
+              <input
+                type="checkbox"
+                checked={customizeInstallments}
+                onChange={(e) => handleToggleCustomize(e.target.checked)}
+              />
+              Personalizar valores das parcelas
+            </label>
+            <span className="text-slate-500">
+              {customizeInstallments ? "Edição manual ativa" : "Rateio automático padrão"}
+            </span>
+          </div>
+
+          {customizeInstallments ? (
+            <InstallmentCustomizationPanel
+              key={editingPurchase?.id ?? "new"}
+              totalCents={parsedPTotal}
+              count={parsedPCount}
+              rowsMeta={installmentRowsMeta}
+              installmentInputs={installmentInputs}
+              onChangeInstallmentInputs={setInstallmentInputs}
+              pinnedIndexes={pinnedIndexes}
+              onChangePinnedIndexes={setPinnedIndexes}
+              onAdjustTotalToSum={(newTotalCents) => setPTotal(centsToInputValue(newTotalCents))}
+              confirmHistoricalPaid={confirmHistoricalPaid}
+              onChangeConfirmHistoricalPaid={setConfirmHistoricalPaid}
+              confirmClosedInvoice={confirmClosedInvoice}
+              onChangeConfirmClosedInvoice={setConfirmClosedInvoice}
+              hideValues={hideValues}
+            />
+          ) : (
+            <div className="space-y-3">
+              {(editingPurchase && !isStructuralEdit && parsedPTotal === editingPurchase.totalCents
+                ? editingPurchase.installments.map((i) => ({
+                    cycle: i.invoiceCycle,
+                    amount: i.amountCents,
+                    seq: i.sequence,
+                  }))
+                : installmentPreview.map((amt, idx) => ({
+                    cycle: shiftYearMonth(pFirstCycle, idx),
+                    amount: amt,
+                    seq: idx + 1,
+                  }))
+              ).length > 0 && (
+                <div className="rounded-xl bg-slate-50 p-3 text-xs dark:bg-slate-800/60">
+                  <p className="mb-1.5 font-semibold">
+                    {editingPurchase && !isStructuralEdit && parsedPTotal === editingPurchase.totalCents
+                      ? "Parcelas persistidas:"
+                      : "Prévia determinística de parcelas (centavos exatos):"}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {(editingPurchase && !isStructuralEdit && parsedPTotal === editingPurchase.totalCents
+                      ? editingPurchase.installments.map((i) => ({
+                          cycle: i.invoiceCycle,
+                          amount: i.amountCents,
+                          seq: i.sequence,
+                        }))
+                      : installmentPreview.map((amt, idx) => ({
+                          cycle: shiftYearMonth(pFirstCycle, idx),
+                          amount: amt,
+                          seq: idx + 1,
+                        }))
+                    ).map((item) => (
+                      <span key={item.seq} className="rounded-lg bg-white px-2 py-1 tabular-nums shadow-xs dark:bg-slate-900">
+                        {item.seq}x ({item.cycle}): {formatCentsBrl(item.amount, hideValues)}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {customValidation.needsHistoricalConfirm && (
+                <label className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100">
+                  <input
+                    type="checkbox"
+                    checked={confirmHistoricalPaid}
+                    onChange={(e) => setConfirmHistoricalPaid(e.target.checked)}
+                  />
+                  Confirmo a alteração de compra com parcelas historicamente pagas
+                </label>
+              )}
+
+              {customValidation.needsClosedConfirm && (
+                <label className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100">
+                  <input
+                    type="checkbox"
+                    checked={confirmClosedInvoice}
+                    onChange={(e) => setConfirmClosedInvoice(e.target.checked)}
+                  />
+                  Confirmo a alteração de parcela(s) em fatura já fechada
+                </label>
+              )}
             </div>
+          )}
+
+          {(purchaseFormError || (!customValidation.canSubmit && (customizeInstallments || Boolean(editingPurchase)) && customValidation.reason)) && (
+            <p role="alert" className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+              {purchaseFormError ?? customValidation.reason}
+            </p>
           )}
 
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" onClick={() => setPurchaseModalOpen(false)} className={btnSecondary}>Cancelar</button>
-            <button type="submit" disabled={commandMutation.isPending} className={btnPrimary}>Registrar compra</button>
+            <button
+              type="submit"
+              disabled={commandMutation.isPending || !customValidation.canSubmit}
+              className={btnPrimary}
+            >
+              {editingPurchase ? "Salvar alterações" : "Registrar compra"}
+            </button>
           </div>
         </form>
       </Modal>

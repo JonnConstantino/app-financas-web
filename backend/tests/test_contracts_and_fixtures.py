@@ -7,7 +7,13 @@ import yaml
 
 from app.domain.dates import YearMonth, clamp_day_of_month, compute_cycle_window, determine_default_first_cycle, resolve_period
 from app.domain.enums import PeriodPreset
-from app.domain.money import MAX_CENTS, parse_cents_string, split_installments
+from app.domain.money import (
+    MAX_CENTS,
+    is_custom_installment_distribution,
+    parse_cents_string,
+    redistribute_installments,
+    split_installments,
+)
 from tests.conftest import REPO_ROOT
 
 
@@ -85,3 +91,39 @@ def test_financial_parity_fixtures_money_and_date_cases_pass() -> None:
     assert got_range.start.isoformat() == last_n["expected"]["start"]
     assert got_range.end.isoformat() == last_n["expected"]["end"]
     assert got_range.day_count_inclusive() == last_n["expected"]["dayCountInclusive"]
+
+
+def test_installment_customization_fixtures_and_catalog_contract() -> None:
+    catalog = json.loads((REPO_ROOT / "contracts" / "command-catalog-v1.json").read_text(encoding="utf-8"))
+    assert "credit_purchase.custom_installments.v1" in catalog["capabilities"]
+    by_cmd = {entry["command"]: entry for entry in catalog["commands"]}
+    assert "installmentAmountsCents" in by_cmd["creditPurchase.create"]["optionalPayloadFields"]
+    assert "installmentAmountsCents" in by_cmd["creditPurchase.update"]["optionalPayloadFields"]
+    assert "confirmHistoricalPaidAdjustment" in by_cmd["creditPurchase.update"]["optionalPayloadFields"]
+    assert "confirmClosedInvoiceAdjustment" in by_cmd["creditPurchase.update"]["optionalPayloadFields"]
+
+    spec = yaml.safe_load((REPO_ROOT / "contracts" / "openapi-v1.yaml").read_text(encoding="utf-8"))
+    assert "capabilities" in spec["components"]["schemas"]["SyncStatusResponse"]["properties"]
+    assert "capabilities" in spec["components"]["schemas"]["PairDeviceResponse"]["properties"]
+    assert "capabilities" in spec["components"]["schemas"]["DatasetSummary"]["properties"]
+    assert "/credit-purchases" in spec["paths"]
+    assert "/credit-purchases/{purchaseId}" in spec["paths"]
+
+    fixture = json.loads(
+        (REPO_ROOT / "contracts" / "fixtures" / "credit_installment_customization_v1.json").read_text(encoding="utf-8")
+    )
+    for case in fixture["distributionCases"]:
+        total = parse_cents_string(case["totalCents"], require_positive=True)
+        count = int(case["installmentCount"])
+        if "expectedAuto" in case:
+            assert [str(v) for v in split_installments(total, count)] == case["expectedAuto"]
+        if "installmentAmountsCents" in case:
+            parsed = [parse_cents_string(v, require_positive=True) for v in case["installmentAmountsCents"]]
+            assert is_custom_installment_distribution(total, parsed) is bool(case["isCustom"])
+
+    for rcase in fixture["redistributionCases"]:
+        total = parse_cents_string(rcase["totalCents"], require_positive=True)
+        count = int(rcase["installmentCount"])
+        fixed = {int(k): parse_cents_string(v, require_positive=True) for k, v in rcase["fixedByIndex"].items()}
+        got = redistribute_installments(total, count, fixed)
+        assert [str(v) for v in got] == rcase["expected"]

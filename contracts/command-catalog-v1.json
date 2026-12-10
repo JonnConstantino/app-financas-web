@@ -1,6 +1,10 @@
 {
   "protocolVersion": 1,
   "commandVersion": 1,
+  "capabilities": [
+    "credit_purchase.custom_installments.v1",
+    "recurring.calendar_policy.v1"
+  ],
   "androidReferenceRepo": "JonnConstantino/app-financas-android",
   "androidReferenceSha": "82578f4c3efba87484865dfa2739691d165bf4f6",
   "revisionReferencePattern": "^\\$ref:[0-9a-fA-F-]{36}:[a-z_]+:[0-9a-fA-F-]{36}$",
@@ -171,6 +175,7 @@
       "androidMethod": "FinanceRepository.saveCreditPurchase",
       "requiredExpectedRevisions": ["credit_card:cardId", "category:categoryId"],
       "requiredPayloadFields": ["id", "cardId", "categoryId", "description", "totalCents", "date", "installmentCount", "firstCycle", "historicalPaidCount", "installmentIds", "invoiceCandidates"],
+      "optionalPayloadFields": ["detail", "promoteDetailToCategory", "promotedCategoryId", "time", "note", "installmentAmountsCents"],
       "affectedEntities": ["category", "credit_purchase", "invoice", "credit_installment"]
     },
     {
@@ -178,7 +183,9 @@
       "commandVersion": 1,
       "androidMethod": "FinanceRepository.saveCreditPurchase",
       "requiredExpectedRevisions": ["credit_purchase:id", "credit_card:cardId", "category:categoryId"],
+      "recommendedExpectedRevisions": ["credit_installment:installmentId..."],
       "requiredPayloadFields": ["id", "cardId", "categoryId", "description", "totalCents", "date", "installmentCount", "firstCycle", "historicalPaidCount"],
+      "optionalPayloadFields": ["detail", "promoteDetailToCategory", "promotedCategoryId", "time", "note", "installmentIds", "invoiceCandidates", "installmentAmountsCents", "confirmHistoricalPaidAdjustment", "confirmClosedInvoiceAdjustment"],
       "affectedEntities": ["category", "credit_purchase", "invoice", "credit_installment"]
     },
     {

@@ -35,7 +35,14 @@ from app.domain.finance.credit_card_engine import CreditCardEngine
 from app.domain.finance.loan_engine import LoanEngine
 from app.domain.finance.models import RecurringRule
 from app.domain.finance.planning_engine import PlanningEngine
-from app.domain.money import MAX_CENTS, format_brl, is_within_monetary_bounds, parse_cents_string
+from app.domain.money import (
+    MAX_CENTS,
+    format_brl,
+    is_custom_installment_distribution,
+    is_within_monetary_bounds,
+    parse_cents_string,
+    split_installments,
+)
 from app.infrastructure.db.models.finance import (
     AccountRecord,
     BudgetRecord,
@@ -184,6 +191,68 @@ def _req_ym(payload: dict[str, Any], key: str) -> YearMonth:
         raise CommandValidationError("VALIDATION_ERROR", str(exc)) from exc
 
 
+def _req_strict_int(payload: dict[str, Any], key: str) -> int:
+    raw = payload.get(key)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve ser um número inteiro.")
+    return raw
+
+
+def _opt_strict_int(payload: dict[str, Any], key: str, default: int = 0) -> int:
+    if key not in payload or payload[key] is None:
+        return default
+    return _req_strict_int(payload, key)
+
+
+def _opt_strict_bool(payload: dict[str, Any], key: str, default: bool = False) -> bool:
+    if key not in payload or payload[key] is None:
+        return default
+    raw = payload[key]
+    if not isinstance(raw, bool):
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve ser booleano (true/false).")
+    return raw
+
+
+def _opt_uuid_list(payload: dict[str, Any], key: str) -> list[str] | None:
+    if key not in payload or payload[key] is None:
+        return None
+    raw = payload[key]
+    if not isinstance(raw, list):
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve ser uma lista de UUIDs.")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve conter apenas UUIDs em string.")
+        try:
+            out.append(str(uuid.UUID(item)))
+        except ValueError as exc:
+            raise CommandValidationError("VALIDATION_ERROR", f"UUID inválido em '{key}'.") from exc
+    return out
+
+
+def _opt_invoice_candidates(payload: dict[str, Any], key: str = "invoiceCandidates") -> dict[str, str]:
+    if key not in payload or payload[key] is None:
+        return {}
+    raw = payload[key]
+    if not isinstance(raw, list):
+        raise CommandValidationError("VALIDATION_ERROR", f"Campo '{key}' deve ser uma lista de candidatos de fatura.")
+    cands: dict[str, str] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            raise CommandValidationError("VALIDATION_ERROR", f"Cada item de '{key}' deve ser um objeto {{cycle, id}}.")
+        raw_cycle = item.get("cycle")
+        raw_id = item.get("id")
+        if not isinstance(raw_cycle, str) or not isinstance(raw_id, str):
+            raise CommandValidationError("VALIDATION_ERROR", f"Cada item de '{key}' deve informar cycle e id válidos.")
+        try:
+            cycle_str = str(YearMonth.parse(raw_cycle))
+            cand_uuid = str(uuid.UUID(raw_id))
+        except ValueError as exc:
+            raise CommandValidationError("VALIDATION_ERROR", f"Item inválido em '{key}': {exc}") from exc
+        cands[cycle_str] = cand_uuid
+    return cands
+
+
 def _resolve_or_promote_category(
     db: Session,
     *,
@@ -286,6 +355,51 @@ def _recompute_invoice_allocations(
         collector.upsert("invoice_allocation", rec)
 
 
+def _parse_opt_installment_amounts(
+    payload: dict[str, Any],
+    *,
+    total_cents: int,
+    installment_count: int,
+) -> list[int] | None:
+    if "installmentAmountsCents" not in payload:
+        return None
+    raw = payload["installmentAmountsCents"]
+    if not isinstance(raw, list):
+        raise CommandValidationError(
+            "INVALID_INSTALLMENT_AMOUNTS",
+            "installmentAmountsCents deve ser uma lista ordenada de valores inteiros em centavos (strings).",
+        )
+    if len(raw) != installment_count:
+        raise CommandValidationError(
+            "INVALID_INSTALLMENT_AMOUNTS_COUNT",
+            f"Quantidade de installmentAmountsCents ({len(raw)}) deve ser igual a installmentCount ({installment_count}).",
+            details={"expectedCount": installment_count, "actualCount": len(raw)},
+        )
+    parsed: list[int] = []
+    for idx, item in enumerate(raw):
+        try:
+            cents = parse_cents_string(item, require_positive=True)
+        except ValueError as exc:
+            raise CommandValidationError(
+                "INVALID_INSTALLMENT_AMOUNT",
+                f"Parcela {idx + 1} inválida: {exc}",
+                details={"sequence": idx + 1},
+            ) from exc
+        parsed.append(cents)
+    actual_sum = sum(parsed)
+    if actual_sum != total_cents:
+        raise CommandValidationError(
+            "INSTALLMENT_SUM_MISMATCH",
+            "A soma dos valores das parcelas deve ser exatamente igual a totalCents.",
+            details={
+                "totalCents": str(total_cents),
+                "installmentsSumCents": str(actual_sum),
+                "differenceCents": str(actual_sum - total_cents),
+            },
+        )
+    return parsed
+
+
 def _create_installments_and_invoices(
     db: Session,
     *,
@@ -299,6 +413,7 @@ def _create_installments_and_invoices(
     invoice_candidates: dict[str, str],
     now: datetime,
     collector: MutationCollector,
+    installment_amounts_cents: list[int] | None = None,
 ) -> None:
     preview = CreditCardEngine.preview_installments(
         total_cents=total_cents,
@@ -307,6 +422,7 @@ def _create_installments_and_invoices(
         closing_day=card.closing_day,
         due_day=card.due_day,
         historical_paid_count=historical_paid_count,
+        installment_amounts_cents=installment_amounts_cents,
     )
     if installment_ids is not None and len(installment_ids) != len(preview):
         raise CommandValidationError(
@@ -1356,10 +1472,10 @@ def dispatch_command(
         p_date = _req_date(payload, "date")
         if p_date > today:
             raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da compra não pode ser futura.")
-        inst_count = int(payload["installmentCount"])
+        inst_count = _req_strict_int(payload, "installmentCount")
         if not (1 <= inst_count <= 120):
             raise CommandValidationError("INVALID_INSTALLMENT_COUNT", "Quantidade de parcelas deve ser entre 1 e 120.")
-        hist_paid = int(payload.get("historicalPaidCount", 0))
+        hist_paid = _opt_strict_int(payload, "historicalPaidCount", default=0)
         if not (0 <= hist_paid <= inst_count):
             raise CommandValidationError("INVALID_HISTORICAL_PAID", "Parcelas já pagas inválidas.")
         first_cycle = _req_ym(payload, "firstCycle")
@@ -1373,7 +1489,7 @@ def dispatch_command(
             db,
             category_id=_req_uuid(payload, "categoryId"),
             detail=_opt_str(payload, "detail", max_len=255),
-            promote=bool(payload.get("promoteDetailToCategory", False)),
+            promote=_opt_strict_bool(payload, "promoteDetailToCategory", default=False),
             promoted_category_id=_opt_uuid(payload, "promotedCategoryId"),
             expected_type=CategoryType.EXPENSE,
             now=now,
@@ -1381,10 +1497,15 @@ def dispatch_command(
         )
         p_time = parse_opt_time(payload.get("time"))
         note = _opt_str(payload, "note")
-        inst_ids = payload.get("installmentIds")
-        if inst_ids is not None:
-            inst_ids = [str(uuid.UUID(i)) for i in inst_ids]
-        inv_cands = {item["cycle"]: str(uuid.UUID(item["id"])) for item in (payload.get("invoiceCandidates") or [])}
+        inst_ids = _opt_uuid_list(payload, "installmentIds")
+        inv_cands = _opt_invoice_candidates(payload, "invoiceCandidates")
+        confirm_hist = _opt_strict_bool(payload, "confirmHistoricalPaidAdjustment", default=False)
+        confirm_closed = _opt_strict_bool(payload, "confirmClosedInvoiceAdjustment", default=False)
+        custom_amounts = _parse_opt_installment_amounts(
+            payload,
+            total_cents=total_cents,
+            installment_count=inst_count,
+        )
 
         if command == "creditPurchase.create":
             if db.get(CreditPurchaseRecord, purchase_id) is not None:
@@ -1420,51 +1541,147 @@ def dispatch_command(
                 invoice_candidates=inv_cands,
                 now=now,
                 collector=collector,
+                installment_amounts_cents=custom_amounts,
             )
         else:
             prev = db.get(CreditPurchaseRecord, purchase_id)
             if prev is None:
                 raise CommandValidationError("PURCHASE_NOT_FOUND", "Compra não encontrada.")
             prev_insts = db.scalars(
-                select(CreditInstallmentRecord).where(CreditInstallmentRecord.purchase_id == purchase_id)
+                select(CreditInstallmentRecord)
+                .where(CreditInstallmentRecord.purchase_id == purchase_id)
+                .order_by(CreditInstallmentRecord.sequence.asc())
             ).all()
             prev_inst_ids = [i.id for i in prev_insts]
-            has_payments = (
-                bool(prev_inst_ids)
-                and db.scalar(
-                    select(InvoiceAllocationRecord.id)
-                    .where(InvoiceAllocationRecord.installment_id.in_(prev_inst_ids))
-                    .limit(1)
-                )
-                is not None
+            prev_amounts = [i.amount_cents for i in prev_insts]
+            prev_is_custom = bool(prev_insts) and (
+                len(prev_insts) != prev.installment_count
+                or is_custom_installment_distribution(prev.total_cents, prev_amounts)
             )
             structural = (
                 prev.card_id != card_id
-                or prev.total_cents != total_cents
                 or prev.installment_count != inst_count
                 or prev.first_cycle != str(first_cycle)
                 or prev.historical_paid_count != hist_paid
+                or len(prev_insts) != inst_count
             )
-            if has_payments and structural:
-                raise CommandValidationError(
-                    "PURCHASE_HAS_PAYMENTS",
-                    "Esta compra possui pagamentos de fatura vinculados. Estorne ou ajuste os pagamentos antes de alterar valores ou parcelas.",
+            total_changed = prev.total_cents != total_cents
+
+            if custom_amounts is not None:
+                target_amounts: list[int] | None = custom_amounts
+            elif prev_is_custom and (structural or total_changed):
+                raise CommandSemanticConflictError(
+                    "CUSTOM_INSTALLMENTS_REQUIRED",
+                    "Esta compra possui valores de parcelas personalizados. Envie installmentAmountsCents explicitamente para alterar total ou estrutura.",
+                    entity_refs=[("credit_purchase", prev.id)] + [("credit_installment", i.id) for i in prev_insts],
+                    details={"purchaseId": prev.id, "hasCustomInstallments": True},
                 )
-            prev.card_id = card_id
-            prev.category_id = resolved_cat_id
-            prev.description = desc
-            prev.detail = resolved_detail
-            prev.total_cents = total_cents
-            prev.date = p_date
-            prev.time = p_time
-            prev.installment_count = inst_count
-            prev.first_cycle = str(first_cycle)
-            prev.historical_paid_count = hist_paid
-            prev.note = note
-            prev.updated_at = now
-            db.flush()
-            collector.upsert("credit_purchase", prev)
+            elif structural or total_changed:
+                target_amounts = split_installments(total_cents, inst_count)
+            else:
+                target_amounts = None
+
+            alloc_by_inst_id: dict[str, int] = {}
+            if prev_inst_ids:
+                for alloc in db.scalars(
+                    select(InvoiceAllocationRecord).where(InvoiceAllocationRecord.installment_id.in_(prev_inst_ids))
+                ).all():
+                    alloc_by_inst_id[alloc.installment_id] = (
+                        alloc_by_inst_id.get(alloc.installment_id, 0) + alloc.amount_cents
+                    )
+            has_any_payments = any(v > 0 for v in alloc_by_inst_id.values())
+
+            invoice_ids = {i.invoice_id for i in prev_insts}
+            invoices_by_id: dict[str, InvoiceRecord] = (
+                {
+                    inv.id: inv
+                    for inv in db.scalars(select(InvoiceRecord).where(InvoiceRecord.id.in_(invoice_ids))).all()
+                }
+                if invoice_ids
+                else {}
+            )
+            paid_invoice_ids: set[str] = (
+                set(
+                    db.scalars(
+                        select(InvoicePaymentRecord.invoice_id).where(
+                            InvoicePaymentRecord.invoice_id.in_(invoice_ids)
+                        )
+                    ).all()
+                )
+                if invoice_ids
+                else set()
+            )
+            adj_by_invoice_id: dict[str, int] = {}
+            for adj in db.scalars(
+                select(CreditAdjustmentRecord).where(CreditAdjustmentRecord.purchase_id == purchase_id)
+            ).all():
+                adj_by_invoice_id[adj.invoice_id] = adj_by_invoice_id.get(adj.invoice_id, 0) + adj.amount_cents
+
             if structural:
+                if has_any_payments or bool(paid_invoice_ids):
+                    raise CommandValidationError(
+                        "PURCHASE_HAS_PAYMENTS",
+                        "Esta compra possui pagamentos de fatura vinculados. Estorne ou ajuste os pagamentos antes de alterar valores ou parcelas.",
+                    )
+                historical_affected = [i for i in prev_insts if i.historical_paid_cents > 0]
+                if historical_affected and not confirm_hist:
+                    raise CommandValidationError(
+                        "CONFIRMATION_REQUIRED_HISTORICAL_PAID",
+                        "Alterar estruturalmente compra com parcelas historicamente pagas exige confirmação explícita.",
+                        details={
+                            "affectedSequences": [i.sequence for i in historical_affected],
+                            "confirmationField": "confirmHistoricalPaidAdjustment",
+                        },
+                    )
+                closed_unpaid_affected = [
+                    i
+                    for i in prev_insts
+                    if i.historical_paid_cents == 0
+                    and i.invoice_id in invoices_by_id
+                    and invoices_by_id[i.invoice_id].closing_date <= today
+                ]
+                if closed_unpaid_affected and not confirm_closed:
+                    raise CommandValidationError(
+                        "CONFIRMATION_REQUIRED_CLOSED_INVOICE",
+                        "Alterar estruturalmente parcelas em faturas já fechadas exige confirmação explícita.",
+                        details={
+                            "affectedSequences": [i.sequence for i in closed_unpaid_affected],
+                            "affectedCycles": [invoices_by_id[i.invoice_id].cycle for i in closed_unpaid_affected],
+                            "confirmationField": "confirmClosedInvoiceAdjustment",
+                        },
+                    )
+                if adj_by_invoice_id:
+                    assert target_amounts is not None
+                    new_cycles_amounts = {
+                        str(first_cycle.plus_months(idx)): amt for idx, amt in enumerate(target_amounts)
+                    }
+                    for adj_inv_id, adj_cents in adj_by_invoice_id.items():
+                        inv_rec = invoices_by_id.get(adj_inv_id)
+                        if (
+                            prev.card_id != card_id
+                            or inv_rec is None
+                            or inv_rec.cycle not in new_cycles_amounts
+                            or new_cycles_amounts[inv_rec.cycle] < adj_cents
+                        ):
+                            raise CommandValidationError(
+                                "PURCHASE_HAS_ADJUSTMENTS",
+                                "Esta compra possui estornos vinculados em faturas incompatíveis com a alteração estrutural.",
+                                details={"invoiceId": adj_inv_id, "adjustmentsCents": str(adj_cents)},
+                            )
+                prev.card_id = card_id
+                prev.category_id = resolved_cat_id
+                prev.description = desc
+                prev.detail = resolved_detail
+                prev.total_cents = total_cents
+                prev.date = p_date
+                prev.time = p_time
+                prev.installment_count = inst_count
+                prev.first_cycle = str(first_cycle)
+                prev.historical_paid_count = hist_paid
+                prev.note = note
+                prev.updated_at = now
+                db.flush()
+                collector.upsert("credit_purchase", prev)
                 for pi in prev_insts:
                     pid = pi.id
                     db.delete(pi)
@@ -1482,7 +1699,107 @@ def dispatch_command(
                     invoice_candidates=inv_cands,
                     now=now,
                     collector=collector,
+                    installment_amounts_cents=target_amounts,
                 )
+            else:
+                changed_pairs = (
+                    [(inst, new_amt) for inst, new_amt in zip(prev_insts, target_amounts) if new_amt != inst.amount_cents]
+                    if target_amounts is not None
+                    else []
+                )
+                for inst, new_amt in changed_pairs:
+                    alloc_paid = alloc_by_inst_id.get(inst.id, 0)
+                    if alloc_paid > 0:
+                        raise CommandValidationError(
+                            "PURCHASE_HAS_PAYMENTS",
+                            f"A parcela {inst.sequence}/{prev.installment_count} possui pagamento de fatura vinculado e não pode ser alterada.",
+                            details={
+                                "installmentId": inst.id,
+                                "sequence": inst.sequence,
+                                "allocatedPaidCents": str(alloc_paid),
+                            },
+                        )
+                    if inst.invoice_id in paid_invoice_ids:
+                        raise CommandValidationError(
+                            "PURCHASE_HAS_PAYMENTS",
+                            f"A fatura da parcela {inst.sequence}/{prev.installment_count} já possui pagamento registrado; estorne o pagamento antes de alterar valores nesta fatura.",
+                            details={
+                                "installmentId": inst.id,
+                                "sequence": inst.sequence,
+                                "invoiceId": inst.invoice_id,
+                            },
+                        )
+                    adj_cents = adj_by_invoice_id.get(inst.invoice_id, 0)
+                    if adj_cents > new_amt:
+                        raise CommandValidationError(
+                            "INSTALLMENT_BELOW_ADJUSTMENTS",
+                            f"A parcela {inst.sequence}/{prev.installment_count} não pode ser menor que os estornos já registrados ({format_brl(adj_cents)}).",
+                            details={
+                                "installmentId": inst.id,
+                                "sequence": inst.sequence,
+                                "adjustmentsCents": str(adj_cents),
+                            },
+                        )
+
+                historical_changed = [inst for inst, _ in changed_pairs if inst.historical_paid_cents > 0]
+                if historical_changed and not confirm_hist:
+                    raise CommandValidationError(
+                        "CONFIRMATION_REQUIRED_HISTORICAL_PAID",
+                        "Alterar parcelas historicamente pagas exige confirmação explícita.",
+                        details={
+                            "affectedSequences": [i.sequence for i in historical_changed],
+                            "confirmationField": "confirmHistoricalPaidAdjustment",
+                        },
+                    )
+
+                closed_unpaid_changed = [
+                    inst
+                    for inst, _ in changed_pairs
+                    if inst.historical_paid_cents == 0
+                    and inst.invoice_id in invoices_by_id
+                    and invoices_by_id[inst.invoice_id].closing_date <= today
+                ]
+                if closed_unpaid_changed and not confirm_closed:
+                    raise CommandValidationError(
+                        "CONFIRMATION_REQUIRED_CLOSED_INVOICE",
+                        "Alterar parcelas em faturas já fechadas exige confirmação explícita.",
+                        details={
+                            "affectedSequences": [i.sequence for i in closed_unpaid_changed],
+                            "affectedCycles": [invoices_by_id[i.invoice_id].cycle for i in closed_unpaid_changed],
+                            "confirmationField": "confirmClosedInvoiceAdjustment",
+                        },
+                    )
+
+                prev.card_id = card_id
+                prev.category_id = resolved_cat_id
+                prev.description = desc
+                prev.detail = resolved_detail
+                prev.total_cents = total_cents
+                prev.date = p_date
+                prev.time = p_time
+                prev.installment_count = inst_count
+                prev.first_cycle = str(first_cycle)
+                prev.historical_paid_count = hist_paid
+                prev.note = note
+                prev.updated_at = now
+                db.flush()
+                collector.upsert("credit_purchase", prev)
+
+                for inst, new_amt in changed_pairs:
+                    old_amt = inst.amount_cents
+                    inst.amount_cents = new_amt
+                    if inst.historical_paid_cents > 0:
+                        if inst.historical_paid_cents == old_amt or inst.historical_paid_cents > new_amt:
+                            inst.historical_paid_cents = new_amt
+                    inst.updated_at = now
+                    db.flush()
+                    collector.upsert("credit_installment", inst)
+
+                if prev_insts and sum(i.amount_cents for i in prev_insts) != prev.total_cents:
+                    raise CommandValidationError(
+                        "INSTALLMENT_SUM_MISMATCH",
+                        "Invariante violada: a soma das parcelas persistidas difere do total da compra.",
+                    )
         return collector
 
     if command == "creditPurchase.delete":

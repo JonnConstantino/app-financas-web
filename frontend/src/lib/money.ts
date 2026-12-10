@@ -122,6 +122,66 @@ export function splitInstallmentsCents(totalCentsStr: string, count: number): st
   return Array.from({ length: count }, (_, idx) => (base + (idx < rem ? 1n : 0n)).toString());
 }
 
+/**
+ * Deterministically redistributes remaining balance across non-fixed installments.
+ * Returns null if fixed amounts leave less than 1 cent per free installment (or mismatch when all fixed).
+ */
+export function redistributeInstallmentsCents(
+  totalCentsStr: string,
+  count: number,
+  fixedByIndex: Record<number, string>,
+): string[] | null {
+  if (count < 1) return null;
+  const total = parseCentsBigInt(totalCentsStr);
+  if (total <= 0n || total > MAX_CENTS) return null;
+
+  const fixedClean = new Map<number, bigint>();
+  for (const [rawIdx, rawAmt] of Object.entries(fixedByIndex)) {
+    const idx = Number.parseInt(rawIdx, 10);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= count) return null;
+    const amt = parseCentsBigInt(rawAmt);
+    if (amt <= 0n || amt > MAX_CENTS) return null;
+    fixedClean.set(idx, amt);
+  }
+
+  const freeIndices: number[] = [];
+  let fixedSum = 0n;
+  for (let i = 0; i < count; i += 1) {
+    const fixedAmt = fixedClean.get(i);
+    if (fixedAmt !== undefined) {
+      fixedSum += fixedAmt;
+    } else {
+      freeIndices.push(i);
+    }
+  }
+
+  if (freeIndices.length === 0) {
+    if (fixedSum !== total) return null;
+    return Array.from({ length: count }, (_, i) => (fixedClean.get(i) ?? 0n).toString());
+  }
+
+  const remaining = total - fixedSum;
+  if (remaining < BigInt(freeIndices.length)) {
+    return null;
+  }
+
+  const freeAmounts = splitInstallmentsCents(remaining.toString(), freeIndices.length);
+  const result = new Array<string>(count);
+  for (const [idx, amt] of fixedClean.entries()) {
+    result[idx] = amt.toString();
+  }
+  for (let k = 0; k < freeIndices.length; k += 1) {
+    result[freeIndices[k]!] = freeAmounts[k]!;
+  }
+  return result;
+}
+
+export function isCustomInstallmentDistribution(totalCentsStr: string, amountsCents: string[]): boolean {
+  if (amountsCents.length === 0) return false;
+  const auto = splitInstallmentsCents(totalCentsStr, amountsCents.length);
+  return amountsCents.some((amt, idx) => parseCentsBigInt(amt) !== parseCentsBigInt(auto[idx]));
+}
+
 export function colorHexToCss(colorHex: number): string {
   const rgb = (colorHex & 0xffffff).toString(16).padStart(6, "0");
   return `#${rgb}`;

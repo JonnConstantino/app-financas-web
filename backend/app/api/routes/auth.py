@@ -29,7 +29,7 @@ from app.application.auth_service import (
     update_owner_profile,
 )
 from app.application.dataset_service import ensure_dataset_state
-from app.core.config import Settings
+from app.core.config import SERVER_CAPABILITIES, Settings
 from app.core.errors import AppError
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import ensure_utc
@@ -108,6 +108,7 @@ def get_session_status(
             schemaVersion=dataset.schema_version,
             initialized=dataset.initialized,
             currentCursor=str(dataset.current_cursor),
+            capabilities=list(SERVER_CAPABILITIES),
         ),
     )
 
@@ -159,6 +160,7 @@ def login(
             schemaVersion=dataset.schema_version,
             initialized=dataset.initialized,
             currentCursor=str(dataset.current_cursor),
+            capabilities=list(SERVER_CAPABILITIES),
         ),
     )
 
