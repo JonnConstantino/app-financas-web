@@ -11,7 +11,7 @@ import { formatCentsBrl, formatDateBr, parseCentsBigInt } from "../../lib/money"
 
 const PRESETS: Array<{ value: PeriodPreset; label: string }> = [
   { value: "THIS_MONTH", label: "Este mês" },
-  { value: "LAST_MONTH", label: "Mês passado" },
+  { value: "PREVIOUS_MONTH", label: "Mês passado" },
   { value: "THIS_WEEK", label: "Esta semana" },
   { value: "LAST_N_DAYS", label: "Últimos 30 dias" },
   { value: "THIS_YEAR", label: "Este ano" },

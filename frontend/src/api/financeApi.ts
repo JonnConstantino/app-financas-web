@@ -6,11 +6,16 @@ import { newClientUuid } from "../lib/money";
 export type FinancialMode = "BUDGET" | "CASH" | "PURCHASES";
 export type PeriodPreset =
   | "TODAY"
-  | "LAST_N_DAYS"
+  | "YESTERDAY"
   | "THIS_WEEK"
+  | "LAST_7_DAYS"
   | "THIS_MONTH"
-  | "LAST_MONTH"
+  | "PREVIOUS_MONTH"
+  | "LAST_30_DAYS"
+  | "THIS_SEMESTER"
   | "THIS_YEAR"
+  | "ALL_TIME"
+  | "LAST_N_DAYS"
   | "CUSTOM";
 
 export interface ExpectedRevision {
