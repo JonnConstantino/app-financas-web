@@ -108,10 +108,14 @@ components:
         - invoice_payment
         - invoice_allocation
         - credit_adjustment
+        - credit_installment_anticipation
+        - credit_installment_anticipation_item
         - loan
         - loan_installment
         - loan_payment
         - loan_adjustment
+        - loan_installment_anticipation
+        - loan_installment_anticipation_item
         - recurring_rule
         - recurring_occurrence
         - budget
@@ -187,7 +191,11 @@ components:
           type: array
           items:
             type: string
-          example: ["credit_purchase.custom_installments.v1", "recurring.calendar_policy.v1"]
+          example:
+            - "credit_purchase.custom_installments.v1"
+            - "credit_purchase.installment_anticipation.v1"
+            - "loan.partial_anticipation.v1"
+            - "recurring.calendar_policy.v1"
 
     SessionStatusResponse:
       type: object
@@ -342,7 +350,11 @@ components:
           type: array
           items:
             type: string
-          example: ["credit_purchase.custom_installments.v1", "recurring.calendar_policy.v1"]
+          example:
+            - "credit_purchase.custom_installments.v1"
+            - "credit_purchase.installment_anticipation.v1"
+            - "loan.partial_anticipation.v1"
+            - "recurring.calendar_policy.v1"
 
     DeviceSummary:
       type: object
@@ -404,7 +416,11 @@ components:
           type: array
           items:
             type: string
-          example: ["credit_purchase.custom_installments.v1", "recurring.calendar_policy.v1"]
+          example:
+            - "credit_purchase.custom_installments.v1"
+            - "credit_purchase.installment_anticipation.v1"
+            - "loan.partial_anticipation.v1"
+            - "recurring.calendar_policy.v1"
 
     ExpectedRevision:
       type: object
@@ -1379,15 +1395,83 @@ paths:
         "200":
           description: Compra e parcelas atualizadas
 
+  /credit-purchases/{purchaseId}/anticipations:
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Antecipa parcelas futuras elegíveis de uma compra no cartão para fatura anterior (creditPurchase.anticipateInstallments)
+      parameters:
+        - name: purchaseId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Parcelas antecipadas e histórico registrado em commit único
+
+  /credit-purchases/{purchaseId}/anticipations/{anticipationId}/reverse:
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Desfaz antecipação de parcelas de cartão preservando histórico auditável (creditPurchase.reverseAnticipation)
+      parameters:
+        - name: purchaseId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: anticipationId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Antecipação revertida com segurança
+
   /loans:
     get:
       tags: [Finance]
       security:
         - WebSessionCookie: []
-      summary: Lista empréstimos com progresso e parcelas
+      summary: Lista empréstimos com progresso, parcelas e histórico de antecipações
       responses:
         "200":
           description: Lista de empréstimos
+
+  /loans/{loanId}/anticipations:
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Realiza antecipação parcial de parcelas selecionadas de empréstimo com distribuição determinística (loan.anticipateInstallments)
+      parameters:
+        - name: loanId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Antecipação parcial registrada em commit único
+
+  /loans/{loanId}/anticipations/{anticipationId}/reverse:
+    post:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Desfaz antecipação parcial agrupada de empréstimo revertendo pagamentos, transações e descontos (loan.reverseAnticipation)
+      parameters:
+        - name: loanId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: anticipationId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Antecipação revertida integralmente com histórico preservado
 
   /recurring-rules:
     get:

@@ -229,10 +229,14 @@ export interface InvoiceItemDetail {
   sequence: number;
   installmentCount: number;
   amountCents: string;
+  refundCents?: string;
+  anticipationDiscountCents?: string;
   adjustedCents: string;
   netAmountCents: string;
   totalPaidCents: string;
   remainingCents: string;
+  isAnticipated?: boolean;
+  originalInvoiceCycle?: string | null;
 }
 
 export interface InvoicePaymentDetail {
@@ -247,6 +251,9 @@ export interface InvoicePaymentDetail {
 export interface InvoiceAdjustmentDetail {
   id: string;
   purchaseId: string;
+  installmentId?: string | null;
+  anticipationId?: string | null;
+  kind?: "REFUND" | "ANTICIPATION_DISCOUNT";
   amountCents: string;
   date: string;
   reason: string;
@@ -261,6 +268,8 @@ export interface InvoiceSummaryItem {
   closingDate: string;
   dueDate: string;
   grossCents: string;
+  refundCents?: string;
+  anticipationDiscountCents?: string;
   adjustmentCents: string;
   netTotalCents: string;
   historicalPaidCents: string;
@@ -272,6 +281,40 @@ export interface InvoiceSummaryItem {
   items: InvoiceItemDetail[];
   payments: InvoicePaymentDetail[];
   adjustments: InvoiceAdjustmentDetail[];
+}
+
+export interface CreditAnticipationItemDetail {
+  id: string;
+  installmentId: string;
+  sequence: number;
+  fromInvoiceId: string;
+  fromCycle: string;
+  toInvoiceId: string;
+  toCycle: string;
+  nominalAmountCents: string;
+  discountAllocatedCents: string;
+  netAmountCents: string;
+}
+
+export interface CreditAnticipationRecordItem {
+  id: string;
+  revision: string;
+  purchaseId: string;
+  cardId: string;
+  targetInvoiceId: string;
+  targetCycle: string;
+  date: string;
+  nominalTotalCents: string;
+  discountCents: string;
+  netTotalCents: string;
+  note: string | null;
+  status: "ACTIVE" | "REVERSED";
+  reversedAt: string | null;
+  reversalReason: string | null;
+  createdAt: string;
+  canReverse: boolean;
+  reverseBlockedReason: string | null;
+  items: CreditAnticipationItemDetail[];
 }
 
 export interface CreditPurchaseInstallmentItem {
@@ -287,6 +330,8 @@ export interface CreditPurchaseInstallmentItem {
   amountCents: string;
   historicalPaidCents: string;
   isHistoricalPaid: boolean;
+  refundCents?: string;
+  anticipationDiscountCents?: string;
   adjustedCents: string;
   netAmountCents: string;
   allocatedPaidCents: string;
@@ -295,6 +340,12 @@ export interface CreditPurchaseInstallmentItem {
   hasCashPayments: boolean;
   hasAdjustments: boolean;
   invoiceHasCashPayments: boolean;
+  isAnticipated?: boolean;
+  activeAnticipationId?: string | null;
+  originalInvoiceCycle?: string | null;
+  anticipatedToCycle?: string | null;
+  canAnticipate?: boolean;
+  anticipationIneligibleReason?: string | null;
 }
 
 export interface CreditPurchaseItem {
@@ -311,6 +362,8 @@ export interface CreditPurchaseItem {
   firstCycle: string;
   historicalPaidCount: number;
   note: string | null;
+  refundCents?: string;
+  anticipationDiscountCents?: string;
   adjustmentCents: string;
   netTotalCents: string;
   paidCents: string;
@@ -318,7 +371,42 @@ export interface CreditPurchaseItem {
   paidInstallmentCount: number;
   hasCashPayments: boolean;
   hasCustomInstallments: boolean;
+  hasActiveAnticipations?: boolean;
+  anticipations?: CreditAnticipationRecordItem[];
   installments: CreditPurchaseInstallmentItem[];
+}
+
+export interface LoanAnticipationItemDetail {
+  id: string;
+  installmentId: string;
+  sequence: number;
+  dueDate: string;
+  nominalRemainingCents: string;
+  paidCents: string;
+  discountCents: string;
+  paymentId: string | null;
+  cashTransactionId: string | null;
+  adjustmentId: string | null;
+}
+
+export interface LoanAnticipationRecordItem {
+  id: string;
+  revision: string;
+  loanId: string;
+  accountId: string;
+  date: string;
+  time: string | null;
+  nominalTotalCents: string;
+  actualPayCents: string;
+  discountCents: string;
+  note: string | null;
+  status: "ACTIVE" | "REVERSED";
+  reversedAt: string | null;
+  reversalReason: string | null;
+  createdAt: string;
+  canReverse: boolean;
+  reverseBlockedReason: string | null;
+  items: LoanAnticipationItemDetail[];
 }
 
 export interface LoanInstallmentItem {
@@ -332,6 +420,8 @@ export interface LoanInstallmentItem {
   totalPaidCents: string;
   remainingCents: string;
   state: "PENDING" | "PARTIALLY_PAID" | "PAID" | "OVERDUE";
+  isAnticipated?: boolean;
+  activeAnticipationId?: string | null;
   payments: Array<{
     id: string;
     revision: string;
@@ -339,6 +429,7 @@ export interface LoanInstallmentItem {
     amountCents: string;
     date: string;
     note: string | null;
+    anticipationId?: string | null;
   }>;
 }
 
@@ -364,6 +455,8 @@ export interface LoanSummaryItem {
   monetaryProgressPercent: number;
   isPaidOff: boolean;
   hasOverdue: boolean;
+  hasActiveAnticipations?: boolean;
+  anticipations?: LoanAnticipationRecordItem[];
   installments: LoanInstallmentItem[];
 }
 

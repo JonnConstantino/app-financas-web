@@ -17,9 +17,11 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from app.domain.dates import YearMonth
 from app.domain.enums import (
     AccountType,
+    AnticipationStatus,
     BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
+    CreditAdjustmentKind,
     GoalState,
     HolidayCalendar,
     OccurrenceStatus,
@@ -37,6 +39,8 @@ from app.domain.finance.models import (
     CreditAdjustment,
     CreditCard,
     CreditInstallment,
+    CreditInstallmentAnticipation,
+    CreditInstallmentAnticipationItem,
     CreditPurchase,
     FinanceSnapshot,
     Goal,
@@ -47,6 +51,8 @@ from app.domain.finance.models import (
     Loan,
     LoanAdjustment,
     LoanInstallment,
+    LoanInstallmentAnticipation,
+    LoanInstallmentAnticipationItem,
     LoanPayment,
     RecurringOccurrence,
     RecurringRule,
@@ -127,11 +133,15 @@ def validate_snapshot_integrity(snapshot: FinanceSnapshot) -> None:
     check_unique([x.id for x in snapshot.credit_installments], "Parcelas de cartão")
     check_unique([x.id for x in snapshot.invoice_payments], "Pagamentos de fatura")
     check_unique([x.id for x in snapshot.invoice_allocations], "Alocações de fatura")
-    check_unique([x.id for x in snapshot.credit_adjustments], "Estornos de cartão")
+    check_unique([x.id for x in snapshot.credit_adjustments], "Estornos/ajustes de cartão")
+    check_unique([x.id for x in snapshot.credit_installment_anticipations], "Antecipações de cartão")
+    check_unique([x.id for x in snapshot.credit_installment_anticipation_items], "Itens de antecipação de cartão")
     check_unique([x.id for x in snapshot.loans], "Empréstimos")
     check_unique([x.id for x in snapshot.loan_installments], "Parcelas de empréstimo")
     check_unique([x.id for x in snapshot.loan_payments], "Pagamentos de empréstimo")
     check_unique([x.id for x in snapshot.loan_adjustments], "Ajustes de empréstimo")
+    check_unique([x.id for x in snapshot.loan_installment_anticipations], "Antecipações de empréstimo")
+    check_unique([x.id for x in snapshot.loan_installment_anticipation_items], "Itens de antecipação de empréstimo")
     check_unique([x.id for x in snapshot.recurring_rules], "Recorrências")
     check_unique([x.id for x in snapshot.recurring_occurrences], "Ocorrências")
     check_unique([x.id for x in snapshot.budgets], "Orçamentos")
@@ -260,12 +270,47 @@ def validate_snapshot_integrity(snapshot: FinanceSnapshot) -> None:
         if alloc.amount_cents <= 0:
             raise ValueError(f"Alocação '{alloc.id}' possui valor inválido.")
 
+    cc_ant_ids = {x.id for x in snapshot.credit_installment_anticipations}
+    loan_ant_ids = {x.id for x in snapshot.loan_installment_anticipations}
+
     for ca in snapshot.credit_adjustments:
         if ca.purchase_id not in purchase_ids or ca.invoice_id not in invoice_ids:
             raise ValueError(f"Estorno '{ca.id}' possui referência inválida.")
+        if ca.installment_id is not None and ca.installment_id not in cc_inst_ids:
+            raise ValueError(f"Ajuste '{ca.id}' referencia parcela inexistente.")
+        if ca.anticipation_id is not None and ca.anticipation_id not in cc_ant_ids:
+            raise ValueError(f"Ajuste '{ca.id}' referencia antecipação inexistente.")
         if ca.amount_cents <= 0:
             raise ValueError(f"Estorno '{ca.id}' possui valor inválido.")
         check_bounds(ca.amount_cents, f"Estorno '{ca.id}'")
+
+    for ant in snapshot.credit_installment_anticipations:
+        if ant.purchase_id not in purchase_ids or ant.card_id not in card_ids or ant.target_invoice_id not in invoice_ids:
+            raise ValueError(f"Antecipação de cartão '{ant.id}' possui referência inválida.")
+        if ant.nominal_total_cents <= 0 or not (0 <= ant.discount_cents <= ant.nominal_total_cents):
+            raise ValueError(f"Antecipação de cartão '{ant.id}' possui valores inválidos.")
+        if ant.net_total_cents != ant.nominal_total_cents - ant.discount_cents:
+            raise ValueError(f"Antecipação de cartão '{ant.id}' possui valor líquido inconsistente.")
+        check_bounds(ant.nominal_total_cents, f"Antecipação '{ant.id}'")
+
+    cc_ant_item_keys: set[tuple[str, str]] = set()
+    for it in snapshot.credit_installment_anticipation_items:
+        if (
+            it.anticipation_id not in cc_ant_ids
+            or it.installment_id not in cc_inst_ids
+            or it.from_invoice_id not in invoice_ids
+            or it.to_invoice_id not in invoice_ids
+        ):
+            raise ValueError(f"Item de antecipação de cartão '{it.id}' possui referência inválida.")
+        k = (it.anticipation_id, it.installment_id)
+        if k in cc_ant_item_keys:
+            raise ValueError(f"Parcela duplicada na antecipação de cartão '{it.anticipation_id}'.")
+        cc_ant_item_keys.add(k)
+        if it.nominal_amount_cents <= 0 or not (0 <= it.discount_allocated_cents <= it.nominal_amount_cents):
+            raise ValueError(f"Item de antecipação de cartão '{it.id}' possui valores inválidos.")
+        if it.net_amount_cents != it.nominal_amount_cents - it.discount_allocated_cents:
+            raise ValueError(f"Item de antecipação de cartão '{it.id}' possui valor líquido inconsistente.")
+        check_bounds(it.nominal_amount_cents, f"Item de antecipação '{it.id}'")
 
     for loan in snapshot.loans:
         if loan.total_contracted_cents <= 0 or loan.installment_count < 1:
@@ -295,6 +340,8 @@ def validate_snapshot_integrity(snapshot: FinanceSnapshot) -> None:
     for lp in snapshot.loan_payments:
         if lp.installment_id not in loan_inst_ids or lp.account_id not in account_ids or lp.cash_transaction_id not in tx_ids:
             raise ValueError(f"Pagamento de empréstimo '{lp.id}' possui referência inválida.")
+        if lp.anticipation_id is not None and lp.anticipation_id not in loan_ant_ids:
+            raise ValueError(f"Pagamento de empréstimo '{lp.id}' referencia antecipação inexistente.")
         if lp.amount_cents <= 0:
             raise ValueError(f"Pagamento de empréstimo '{lp.id}' inválido.")
         check_bounds(lp.amount_cents, f"Pagamento de empréstimo '{lp.id}'")
@@ -302,9 +349,34 @@ def validate_snapshot_integrity(snapshot: FinanceSnapshot) -> None:
     for la in snapshot.loan_adjustments:
         if la.loan_id not in loan_ids or la.installment_id not in loan_inst_ids:
             raise ValueError(f"Ajuste de empréstimo '{la.id}' possui referência inválida.")
+        if la.anticipation_id is not None and la.anticipation_id not in loan_ant_ids:
+            raise ValueError(f"Ajuste de empréstimo '{la.id}' referencia antecipação inexistente.")
         if la.reduction_cents <= 0:
             raise ValueError(f"Ajuste de empréstimo '{la.id}' possui redução inválida.")
         check_bounds(la.reduction_cents, f"Ajuste de empréstimo '{la.id}'")
+
+    for lant in snapshot.loan_installment_anticipations:
+        if lant.loan_id not in loan_ids or lant.account_id not in account_ids:
+            raise ValueError(f"Antecipação de empréstimo '{lant.id}' possui referência inválida.")
+        if lant.nominal_total_cents <= 0 or lant.actual_pay_cents <= 0 or lant.actual_pay_cents > lant.nominal_total_cents:
+            raise ValueError(f"Antecipação de empréstimo '{lant.id}' possui valores inválidos.")
+        if lant.discount_cents != lant.nominal_total_cents - lant.actual_pay_cents:
+            raise ValueError(f"Antecipação de empréstimo '{lant.id}' possui desconto inconsistente.")
+        check_bounds(lant.nominal_total_cents, f"Antecipação de empréstimo '{lant.id}'")
+
+    loan_ant_item_keys: set[tuple[str, str]] = set()
+    for lit in snapshot.loan_installment_anticipation_items:
+        if lit.anticipation_id not in loan_ant_ids or lit.installment_id not in loan_inst_ids:
+            raise ValueError(f"Item de antecipação de empréstimo '{lit.id}' possui referência inválida.")
+        k = (lit.anticipation_id, lit.installment_id)
+        if k in loan_ant_item_keys:
+            raise ValueError(f"Parcela duplicada na antecipação de empréstimo '{lit.anticipation_id}'.")
+        loan_ant_item_keys.add(k)
+        if lit.nominal_remaining_cents <= 0 or lit.paid_cents < 0 or lit.discount_cents < 0:
+            raise ValueError(f"Item de antecipação de empréstimo '{lit.id}' possui valores inválidos.")
+        if lit.paid_cents + lit.discount_cents != lit.nominal_remaining_cents:
+            raise ValueError(f"Item de antecipação de empréstimo '{lit.id}' possui soma inconsistente.")
+        check_bounds(lit.nominal_remaining_cents, f"Item de antecipação de empréstimo '{lit.id}'")
 
     for rule in snapshot.recurring_rules:
         if rule.category_id not in category_ids or rule.expected_amount_cents <= 0:
@@ -516,6 +588,9 @@ def snapshot_to_backup_payload_v1(snapshot: FinanceSnapshot) -> dict[str, Any]:
                 "id": ca.id,
                 "purchaseId": ca.purchase_id,
                 "invoiceId": ca.invoice_id,
+                "installmentId": ca.installment_id,
+                "anticipationId": ca.anticipation_id,
+                "kind": ca.kind.value,
                 "amountCents": ca.amount_cents,
                 "date": ca.date.isoformat(),
                 "reason": ca.reason,
@@ -523,6 +598,43 @@ def snapshot_to_backup_payload_v1(snapshot: FinanceSnapshot) -> dict[str, Any]:
                 "updatedAt": _to_epoch_millis(ca.updated_at),
             }
             for ca in snapshot.credit_adjustments
+        ],
+        "creditInstallmentAnticipations": [
+            {
+                "id": a.id,
+                "purchaseId": a.purchase_id,
+                "cardId": a.card_id,
+                "targetInvoiceId": a.target_invoice_id,
+                "targetCycle": str(a.target_cycle),
+                "date": a.date.isoformat(),
+                "nominalTotalCents": a.nominal_total_cents,
+                "discountCents": a.discount_cents,
+                "netTotalCents": a.net_total_cents,
+                "note": a.note,
+                "status": a.status.value,
+                "reversedAt": _to_epoch_millis(a.reversed_at) if a.reversed_at else None,
+                "reversalReason": a.reversal_reason,
+                "createdAt": _to_epoch_millis(a.created_at),
+                "updatedAt": _to_epoch_millis(a.updated_at),
+            }
+            for a in snapshot.credit_installment_anticipations
+        ],
+        "creditInstallmentAnticipationItems": [
+            {
+                "id": it.id,
+                "anticipationId": it.anticipation_id,
+                "installmentId": it.installment_id,
+                "sequence": it.sequence,
+                "fromInvoiceId": it.from_invoice_id,
+                "fromCycle": str(it.from_cycle),
+                "toInvoiceId": it.to_invoice_id,
+                "toCycle": str(it.to_cycle),
+                "nominalAmountCents": it.nominal_amount_cents,
+                "discountAllocatedCents": it.discount_allocated_cents,
+                "netAmountCents": it.net_amount_cents,
+                "createdAt": _to_epoch_millis(it.created_at),
+            }
+            for it in snapshot.credit_installment_anticipation_items
         ],
         "loans": [
             {
@@ -564,6 +676,7 @@ def snapshot_to_backup_payload_v1(snapshot: FinanceSnapshot) -> dict[str, Any]:
                 "id": lp.id,
                 "installmentId": lp.installment_id,
                 "accountId": lp.account_id,
+                "anticipationId": lp.anticipation_id,
                 "amountCents": lp.amount_cents,
                 "date": lp.date.isoformat(),
                 "time": lp.time.isoformat() if lp.time else None,
@@ -579,6 +692,7 @@ def snapshot_to_backup_payload_v1(snapshot: FinanceSnapshot) -> dict[str, Any]:
                 "id": la.id,
                 "loanId": la.loan_id,
                 "installmentId": la.installment_id,
+                "anticipationId": la.anticipation_id,
                 "reductionCents": la.reduction_cents,
                 "date": la.date.isoformat(),
                 "reason": la.reason,
@@ -586,6 +700,42 @@ def snapshot_to_backup_payload_v1(snapshot: FinanceSnapshot) -> dict[str, Any]:
                 "updatedAt": _to_epoch_millis(la.updated_at),
             }
             for la in snapshot.loan_adjustments
+        ],
+        "loanInstallmentAnticipations": [
+            {
+                "id": a.id,
+                "loanId": a.loan_id,
+                "accountId": a.account_id,
+                "date": a.date.isoformat(),
+                "time": a.time.isoformat() if a.time else None,
+                "nominalTotalCents": a.nominal_total_cents,
+                "actualPayCents": a.actual_pay_cents,
+                "discountCents": a.discount_cents,
+                "note": a.note,
+                "status": a.status.value,
+                "reversedAt": _to_epoch_millis(a.reversed_at) if a.reversed_at else None,
+                "reversalReason": a.reversal_reason,
+                "createdAt": _to_epoch_millis(a.created_at),
+                "updatedAt": _to_epoch_millis(a.updated_at),
+            }
+            for a in snapshot.loan_installment_anticipations
+        ],
+        "loanInstallmentAnticipationItems": [
+            {
+                "id": it.id,
+                "anticipationId": it.anticipation_id,
+                "installmentId": it.installment_id,
+                "sequence": it.sequence,
+                "dueDate": it.due_date.isoformat(),
+                "nominalRemainingCents": it.nominal_remaining_cents,
+                "paidCents": it.paid_cents,
+                "discountCents": it.discount_cents,
+                "paymentId": it.payment_id,
+                "cashTransactionId": it.cash_transaction_id,
+                "adjustmentId": it.adjustment_id,
+                "createdAt": _to_epoch_millis(it.created_at),
+            }
+            for it in snapshot.loan_installment_anticipation_items
         ],
         "recurringRules": [
             {
@@ -871,8 +1021,48 @@ def backup_payload_v1_to_snapshot(payload: dict[str, Any]) -> FinanceSnapshot:
                 reason=x["reason"],
                 created_at=_parse_ts(x["createdAt"]),
                 updated_at=_parse_ts(x["updatedAt"]),
+                kind=CreditAdjustmentKind(x.get("kind") or CreditAdjustmentKind.REFUND.value),
+                installment_id=x.get("installmentId"),
+                anticipation_id=x.get("anticipationId"),
             )
             for x in payload.get("creditAdjustments", [])
+        ),
+        credit_installment_anticipations=tuple(
+            CreditInstallmentAnticipation(
+                id=x["id"],
+                purchase_id=x["purchaseId"],
+                card_id=x["cardId"],
+                target_invoice_id=x["targetInvoiceId"],
+                target_cycle=YearMonth.parse(x["targetCycle"]),
+                date=date.fromisoformat(x["date"]),
+                nominal_total_cents=_parse_int_cents(x["nominalTotalCents"]),
+                discount_cents=_parse_int_cents(x["discountCents"]),
+                net_total_cents=_parse_int_cents(x["netTotalCents"]),
+                note=x.get("note"),
+                status=AnticipationStatus(x["status"]),
+                reversed_at=_parse_ts(x["reversedAt"]) if x.get("reversedAt") else None,
+                reversal_reason=x.get("reversalReason"),
+                created_at=_parse_ts(x["createdAt"]),
+                updated_at=_parse_ts(x["updatedAt"]),
+            )
+            for x in payload.get("creditInstallmentAnticipations", [])
+        ),
+        credit_installment_anticipation_items=tuple(
+            CreditInstallmentAnticipationItem(
+                id=x["id"],
+                anticipation_id=x["anticipationId"],
+                installment_id=x["installmentId"],
+                sequence=int(x["sequence"]),
+                from_invoice_id=x["fromInvoiceId"],
+                from_cycle=YearMonth.parse(x["fromCycle"]),
+                to_invoice_id=x["toInvoiceId"],
+                to_cycle=YearMonth.parse(x["toCycle"]),
+                nominal_amount_cents=_parse_int_cents(x["nominalAmountCents"]),
+                discount_allocated_cents=_parse_int_cents(x["discountAllocatedCents"]),
+                net_amount_cents=_parse_int_cents(x["netAmountCents"]),
+                created_at=_parse_ts(x["createdAt"]),
+            )
+            for x in payload.get("creditInstallmentAnticipationItems", [])
         ),
         loans=tuple(
             Loan(
@@ -921,6 +1111,7 @@ def backup_payload_v1_to_snapshot(payload: dict[str, Any]) -> FinanceSnapshot:
                 note=x.get("note"),
                 created_at=_parse_ts(x["createdAt"]),
                 updated_at=_parse_ts(x["updatedAt"]),
+                anticipation_id=x.get("anticipationId"),
             )
             for x in payload.get("loanPayments", [])
         ),
@@ -934,8 +1125,45 @@ def backup_payload_v1_to_snapshot(payload: dict[str, Any]) -> FinanceSnapshot:
                 reason=x["reason"],
                 created_at=_parse_ts(x["createdAt"]),
                 updated_at=_parse_ts(x["updatedAt"]),
+                anticipation_id=x.get("anticipationId"),
             )
             for x in payload.get("loanAdjustments", [])
+        ),
+        loan_installment_anticipations=tuple(
+            LoanInstallmentAnticipation(
+                id=x["id"],
+                loan_id=x["loanId"],
+                account_id=x["accountId"],
+                date=date.fromisoformat(x["date"]),
+                time=time.fromisoformat(x["time"]) if x.get("time") else None,
+                nominal_total_cents=_parse_int_cents(x["nominalTotalCents"]),
+                actual_pay_cents=_parse_int_cents(x["actualPayCents"]),
+                discount_cents=_parse_int_cents(x["discountCents"]),
+                note=x.get("note"),
+                status=AnticipationStatus(x["status"]),
+                reversed_at=_parse_ts(x["reversedAt"]) if x.get("reversedAt") else None,
+                reversal_reason=x.get("reversalReason"),
+                created_at=_parse_ts(x["createdAt"]),
+                updated_at=_parse_ts(x["updatedAt"]),
+            )
+            for x in payload.get("loanInstallmentAnticipations", [])
+        ),
+        loan_installment_anticipation_items=tuple(
+            LoanInstallmentAnticipationItem(
+                id=x["id"],
+                anticipation_id=x["anticipationId"],
+                installment_id=x["installmentId"],
+                sequence=int(x["sequence"]),
+                due_date=date.fromisoformat(x["dueDate"]),
+                nominal_remaining_cents=_parse_int_cents(x["nominalRemainingCents"]),
+                paid_cents=_parse_int_cents(x["paidCents"]),
+                discount_cents=_parse_int_cents(x["discountCents"]),
+                payment_id=x.get("paymentId"),
+                cash_transaction_id=x.get("cashTransactionId"),
+                adjustment_id=x.get("adjustmentId"),
+                created_at=_parse_ts(x["createdAt"]),
+            )
+            for x in payload.get("loanInstallmentAnticipationItems", [])
         ),
         recurring_rules=tuple(
             RecurringRule(

@@ -182,6 +182,76 @@ export function isCustomInstallmentDistribution(totalCentsStr: string, amountsCe
   return amountsCents.some((amt, idx) => parseCentsBigInt(amt) !== parseCentsBigInt(auto[idx]));
 }
 
+/**
+ * Exact Python/Kotlin parity proportional integer cent distribution (Hamilton largest-remainder).
+ * Zero floating-point arithmetic (pure BigInt).
+ * Tie-breaker: highest sequence first (furthest installment), then lexicographical id ascending.
+ */
+export function distributeProportionalCents(
+  totalToDistributeCentsStr: string,
+  items: Array<{ id: string; sequence: number; weightCents: string }>,
+): Record<string, string> {
+  const totalDist = parseCentsBigInt(totalToDistributeCentsStr);
+  if (items.length === 0) return {};
+
+  const ordered = [...items].sort((a, b) => a.sequence - b.sequence || a.id.localeCompare(b.id));
+  let totalWeight = 0n;
+  for (const item of ordered) {
+    const w = parseCentsBigInt(item.weightCents);
+    if (w <= 0n) throw new Error(`Peso inválido para item ${item.id}`);
+    totalWeight += w;
+  }
+  if (totalDist < 0n || totalDist > totalWeight) {
+    throw new Error("Valor a distribuir deve estar entre 0 e a soma dos pesos.");
+  }
+  if (totalDist === 0n) {
+    const zeroMap: Record<string, string> = {};
+    for (const item of ordered) zeroMap[item.id] = "0";
+    return zeroMap;
+  }
+
+  const bases = new Map<string, bigint>();
+  const remainders: Array<{ id: string; sequence: number; weight: bigint; rem: bigint }> = [];
+  let allocatedSum = 0n;
+
+  for (const item of ordered) {
+    const weight = parseCentsBigInt(item.weightCents);
+    const num = totalDist * weight;
+    const base = num / totalWeight;
+    const rem = num % totalWeight;
+    bases.set(item.id, base);
+    allocatedSum += base;
+    remainders.push({ id: item.id, sequence: item.sequence, weight, rem });
+  }
+
+  let leftover = totalDist - allocatedSum;
+  if (leftover > 0n) {
+    remainders.sort((a, b) => {
+      if (a.rem !== b.rem) return a.rem > b.rem ? -1 : 1;
+      if (a.sequence !== b.sequence) return b.sequence - a.sequence;
+      return a.id.localeCompare(b.id);
+    });
+    for (const r of remainders) {
+      if (leftover <= 0n) break;
+      const cur = bases.get(r.id) ?? 0n;
+      if (cur < r.weight) {
+        bases.set(r.id, cur + 1n);
+        leftover -= 1n;
+      }
+    }
+  }
+
+  const out: Record<string, string> = {};
+  for (const item of ordered) {
+    out[item.id] = (bases.get(item.id) ?? 0n).toString();
+  }
+  return out;
+}
+
+export function compareYearMonths(a: string, b: string): number {
+  return a.localeCompare(b);
+}
+
 export function colorHexToCss(colorHex: number): string {
   const rgb = (colorHex & 0xffffff).toString(16).padStart(6, "0");
   return `#${rgb}`;

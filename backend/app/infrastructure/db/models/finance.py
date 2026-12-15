@@ -257,8 +257,11 @@ class CreditAdjustmentRecord(Base):
     __table_args__ = (
         Index("ix_credit_adjustments_purchase_id", "purchase_id"),
         Index("ix_credit_adjustments_invoice_id", "invoice_id"),
+        Index("ix_credit_adjustments_installment_id", "installment_id"),
+        Index("ix_credit_adjustments_anticipation_id", "anticipation_id"),
         Index("ix_credit_adjustments_date", "date"),
         CheckConstraint("amount_cents BETWEEN 1 AND 99999999999", name="amount_positive_bounds"),
+        CheckConstraint("kind IN ('REFUND', 'ANTICIPATION_DISCOUNT')", name="kind_valid"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -266,11 +269,93 @@ class CreditAdjustmentRecord(Base):
         String(36), ForeignKey("credit_purchases.id", ondelete="RESTRICT"), nullable=False
     )
     invoice_id: Mapped[str] = mapped_column(String(36), ForeignKey("invoices.id", ondelete="RESTRICT"), nullable=False)
+    installment_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("credit_installments.id", ondelete="RESTRICT"), nullable=True
+    )
+    anticipation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("credit_installment_anticipations.id", ondelete="RESTRICT"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(String(24), nullable=False, default="REFUND", server_default="REFUND")
     amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class CreditInstallmentAnticipationRecord(Base):
+    __tablename__ = "credit_installment_anticipations"
+    __table_args__ = (
+        Index("ix_cc_anticipations_purchase_id", "purchase_id"),
+        Index("ix_cc_anticipations_card_id", "card_id"),
+        Index("ix_cc_anticipations_target_invoice_id", "target_invoice_id"),
+        Index("ix_cc_anticipations_status", "status"),
+        CheckConstraint("nominal_total_cents BETWEEN 1 AND 99999999999", name="nominal_positive_bounds"),
+        CheckConstraint("discount_cents >= 0 AND discount_cents <= nominal_total_cents", name="discount_bounds"),
+        CheckConstraint("net_total_cents >= 0 AND net_total_cents = nominal_total_cents - discount_cents", name="net_exact"),
+        CheckConstraint("status IN ('ACTIVE', 'REVERSED')", name="status_valid"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    purchase_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("credit_purchases.id", ondelete="RESTRICT"), nullable=False
+    )
+    card_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("credit_cards.id", ondelete="RESTRICT"), nullable=False
+    )
+    target_invoice_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("invoices.id", ondelete="RESTRICT"), nullable=False
+    )
+    target_cycle: Mapped[str] = mapped_column(String(7), nullable=False)
+    date: Mapped[date] = mapped_column(Date, nullable=False)
+    nominal_total_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    discount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    net_total_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE", server_default="ACTIVE")
+    reversed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reversal_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class CreditInstallmentAnticipationItemRecord(Base):
+    __tablename__ = "credit_installment_anticipation_items"
+    __table_args__ = (
+        UniqueConstraint("anticipation_id", "installment_id", name="uq_cc_ant_items_ant_inst"),
+        Index("ix_cc_ant_items_anticipation_id", "anticipation_id"),
+        Index("ix_cc_ant_items_installment_id", "installment_id"),
+        CheckConstraint("nominal_amount_cents BETWEEN 1 AND 99999999999", name="nominal_positive_bounds"),
+        CheckConstraint(
+            "discount_allocated_cents >= 0 AND discount_allocated_cents <= nominal_amount_cents",
+            name="discount_bounds",
+        ),
+        CheckConstraint(
+            "net_amount_cents >= 0 AND net_amount_cents = nominal_amount_cents - discount_allocated_cents",
+            name="net_exact",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    anticipation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("credit_installment_anticipations.id", ondelete="RESTRICT"), nullable=False
+    )
+    installment_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("credit_installments.id", ondelete="RESTRICT"), nullable=False
+    )
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    from_invoice_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("invoices.id", ondelete="RESTRICT"), nullable=False
+    )
+    from_cycle: Mapped[str] = mapped_column(String(7), nullable=False)
+    to_invoice_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("invoices.id", ondelete="RESTRICT"), nullable=False
+    )
+    to_cycle: Mapped[str] = mapped_column(String(7), nullable=False)
+    nominal_amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    discount_allocated_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    net_amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class LoanRecord(Base):
@@ -332,6 +417,7 @@ class LoanPaymentRecord(Base):
     __table_args__ = (
         Index("ix_loan_payments_installment_id", "installment_id"),
         Index("ix_loan_payments_account_id", "account_id"),
+        Index("ix_loan_payments_anticipation_id", "anticipation_id"),
         Index("ix_loan_payments_date", "date"),
         CheckConstraint("amount_cents BETWEEN 1 AND 99999999999", name="amount_positive_bounds"),
     )
@@ -341,6 +427,9 @@ class LoanPaymentRecord(Base):
         String(36), ForeignKey("loan_installments.id", ondelete="RESTRICT"), nullable=False
     )
     account_id: Mapped[str] = mapped_column(String(36), ForeignKey("accounts.id", ondelete="RESTRICT"), nullable=False)
+    anticipation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("loan_installment_anticipations.id", ondelete="RESTRICT"), nullable=True
+    )
     amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False)
     time: Mapped[time | None] = mapped_column(Time, nullable=True)
@@ -357,6 +446,7 @@ class LoanAdjustmentRecord(Base):
     __table_args__ = (
         Index("ix_loan_adjustments_loan_id", "loan_id"),
         Index("ix_loan_adjustments_installment_id", "installment_id"),
+        Index("ix_loan_adjustments_anticipation_id", "anticipation_id"),
         Index("ix_loan_adjustments_date", "date"),
         CheckConstraint("reduction_cents BETWEEN 1 AND 99999999999", name="reduction_positive_bounds"),
     )
@@ -366,11 +456,71 @@ class LoanAdjustmentRecord(Base):
     installment_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("loan_installments.id", ondelete="RESTRICT"), nullable=False
     )
+    anticipation_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("loan_installment_anticipations.id", ondelete="RESTRICT"), nullable=True
+    )
     reduction_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class LoanInstallmentAnticipationRecord(Base):
+    __tablename__ = "loan_installment_anticipations"
+    __table_args__ = (
+        Index("ix_loan_anticipations_loan_id", "loan_id"),
+        Index("ix_loan_anticipations_account_id", "account_id"),
+        Index("ix_loan_anticipations_status", "status"),
+        CheckConstraint("nominal_total_cents BETWEEN 1 AND 99999999999", name="nominal_positive_bounds"),
+        CheckConstraint("actual_pay_cents BETWEEN 1 AND 99999999999", name="actual_pay_positive_bounds"),
+        CheckConstraint("discount_cents >= 0 AND discount_cents = nominal_total_cents - actual_pay_cents", name="discount_exact"),
+        CheckConstraint("status IN ('ACTIVE', 'REVERSED')", name="status_valid"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    loan_id: Mapped[str] = mapped_column(String(36), ForeignKey("loans.id", ondelete="RESTRICT"), nullable=False)
+    account_id: Mapped[str] = mapped_column(String(36), ForeignKey("accounts.id", ondelete="RESTRICT"), nullable=False)
+    date: Mapped[date] = mapped_column(Date, nullable=False)
+    time: Mapped[time | None] = mapped_column(Time, nullable=True)
+    nominal_total_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    actual_pay_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    discount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE", server_default="ACTIVE")
+    reversed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reversal_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class LoanInstallmentAnticipationItemRecord(Base):
+    __tablename__ = "loan_installment_anticipation_items"
+    __table_args__ = (
+        UniqueConstraint("anticipation_id", "installment_id", name="uq_loan_ant_items_ant_inst"),
+        Index("ix_loan_ant_items_anticipation_id", "anticipation_id"),
+        Index("ix_loan_ant_items_installment_id", "installment_id"),
+        CheckConstraint("nominal_remaining_cents BETWEEN 1 AND 99999999999", name="nominal_positive_bounds"),
+        CheckConstraint("paid_cents >= 0 AND discount_cents >= 0", name="non_negative_parts"),
+        CheckConstraint("paid_cents + discount_cents = nominal_remaining_cents", name="parts_sum_exact"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    anticipation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("loan_installment_anticipations.id", ondelete="RESTRICT"), nullable=False
+    )
+    installment_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("loan_installments.id", ondelete="RESTRICT"), nullable=False
+    )
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    nominal_remaining_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    paid_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    discount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payment_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    cash_transaction_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    adjustment_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class RecurringRuleRecord(Base):

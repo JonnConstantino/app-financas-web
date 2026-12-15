@@ -127,6 +127,68 @@ def is_custom_installment_distribution(total_cents: int, amounts_cents: list[int
     return amounts_cents != split_installments(total_cents, len(amounts_cents))
 
 
+def distribute_proportional_cents(
+    total_to_distribute_cents: int,
+    weighted_items: list[tuple[str, int, int]],
+) -> dict[str, int]:
+    """
+    Deterministically distributes an integer cent amount proportionally across weighted items
+    using pure integer Hamilton (largest-remainder) arithmetic — zero floating point.
+
+    Each item is (item_id, sequence, weight_cents) with weight_cents > 0.
+    Invariants guaranteed:
+      - 0 <= allocated[item_id] <= weight_cents
+      - sum(allocated.values()) == total_to_distribute_cents
+    Tie-breaker for equal remainders: highest sequence first (furthest installment first),
+    then lexicographical item_id ascending.
+    """
+    if isinstance(total_to_distribute_cents, bool) or not isinstance(total_to_distribute_cents, int):
+        raise ValueError("Valor a distribuir deve ser inteiro em centavos.")
+    if not weighted_items:
+        if total_to_distribute_cents != 0:
+            raise ValueError("Lista de parcelas vazia para distribuição monetária.")
+        return {}
+    total_weight = 0
+    seen_ids: set[str] = set()
+    for item_id, _seq, weight in weighted_items:
+        if item_id in seen_ids:
+            raise ValueError(f"Item duplicado na distribuição: {item_id}")
+        seen_ids.add(item_id)
+        if isinstance(weight, bool) or not isinstance(weight, int) or weight <= 0:
+            raise ValueError(f"Peso inválido para item {item_id}.")
+        total_weight += weight
+    if total_to_distribute_cents < 0 or total_to_distribute_cents > total_weight:
+        raise ValueError("Valor a distribuir deve estar entre 0 e a soma dos valores selecionados.")
+    if total_to_distribute_cents == 0:
+        return {item_id: 0 for item_id, _seq, _w in weighted_items}
+
+    # Sort canonically before computing base + remainder
+    ordered = sorted(weighted_items, key=lambda x: (x[1], x[0]))
+    bases: dict[str, int] = {}
+    remainders: list[tuple[int, int, str, int]] = []  # (rem, seq, item_id, weight)
+    allocated_sum = 0
+    for item_id, seq, weight in ordered:
+        num = total_to_distribute_cents * weight
+        base, rem = divmod(num, total_weight)
+        bases[item_id] = base
+        allocated_sum += base
+        remainders.append((rem, seq, item_id, weight))
+
+    leftover = total_to_distribute_cents - allocated_sum
+    if leftover > 0:
+        # Largest remainder first; deterministic tie-breaker: highest sequence first, then item_id ASC
+        remainders.sort(key=lambda r: (-r[0], -r[1], r[2]))
+        for _rem, _seq, item_id, weight in remainders:
+            if leftover <= 0:
+                break
+            if bases[item_id] < weight:
+                bases[item_id] += 1
+                leftover -= 1
+
+    assert leftover == 0
+    return bases
+
+
 def calculate_percentage(part_cents: int, total_cents: int) -> float:
     """Display-only percentage matching Android MoneyFormatter.calculatePercentage. Never divides by zero."""
     if total_cents == 0:

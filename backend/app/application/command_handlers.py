@@ -18,11 +18,14 @@ from app.core.security import ensure_utc
 from app.domain.dates import YearMonth, format_date_br, format_year_month_short
 from app.domain.enums import (
     AccountType,
+    AnticipationStatus,
     BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
+    CreditAdjustmentKind,
     GoalState,
     HolidayCalendar,
+    InvoiceStatus,
     OccurrenceStatus,
     RecurringFrequency,
     RecurringPaymentMethod,
@@ -49,6 +52,8 @@ from app.infrastructure.db.models.finance import (
     CategoryRecord,
     CreditAdjustmentRecord,
     CreditCardRecord,
+    CreditInstallmentAnticipationItemRecord,
+    CreditInstallmentAnticipationRecord,
     CreditInstallmentRecord,
     CreditPurchaseRecord,
     GoalRecord,
@@ -57,6 +62,8 @@ from app.infrastructure.db.models.finance import (
     InvoicePaymentRecord,
     InvoiceRecord,
     LoanAdjustmentRecord,
+    LoanInstallmentAnticipationItemRecord,
+    LoanInstallmentAnticipationRecord,
     LoanInstallmentRecord,
     LoanPaymentRecord,
     LoanRecord,
@@ -623,6 +630,197 @@ def _generate_missing_occurrences_for_rule(
     return created_count
 
 
+def evaluate_credit_anticipation_reversal_block(
+    db: Session,
+    ant: CreditInstallmentAnticipationRecord,
+    today: date,
+) -> tuple[str, str] | None:
+    """
+    Returns (error_code, message) if reversing a credit card installment anticipation is unsafe,
+    or None if reversal is safe (ignoring closed-invoice confirmation, checked separately).
+    """
+    if ant.status != AnticipationStatus.ACTIVE.value:
+        return ("ANTICIPATION_ALREADY_REVERSED", "Esta antecipação já foi revertida.")
+
+    items = db.scalars(
+        select(CreditInstallmentAnticipationItemRecord)
+        .where(CreditInstallmentAnticipationItemRecord.anticipation_id == ant.id)
+        .order_by(CreditInstallmentAnticipationItemRecord.sequence.asc())
+    ).all()
+    if not items:
+        return ("ANTICIPATION_INVALID", "Antecipação sem parcelas registradas.")
+
+    target_has_payments = (
+        db.scalar(
+            select(InvoicePaymentRecord.id).where(InvoicePaymentRecord.invoice_id == ant.target_invoice_id).limit(1)
+        )
+        is not None
+    )
+    if target_has_payments:
+        return (
+            "ANTICIPATION_REVERSAL_BLOCKED_TARGET_INVOICE_PAID",
+            "Não é possível desfazer a antecipação porque a fatura de destino já possui pagamentos registrados. Estorne os pagamentos primeiro.",
+        )
+
+    snap = load_consistent_snapshot(db)
+    inv_summaries = {s.invoice.id: s for s in CreditCardEngine.build_invoice_summaries(snap, today)}
+
+    anticipated_inst_ids = {it.installment_id for it in items}
+    for it in items:
+        inst = db.get(CreditInstallmentRecord, it.installment_id)
+        if inst is None or inst.invoice_id != it.to_invoice_id:
+            return (
+                "ANTICIPATION_REVERSAL_BLOCKED_INSTALLMENT_MOVED",
+                f"A parcela {it.sequence} não está mais na fatura de destino ({it.to_cycle}).",
+            )
+        if inst.historical_paid_cents > 0:
+            return (
+                "ANTICIPATION_REVERSAL_BLOCKED_HAS_PAYMENTS",
+                f"A parcela {it.sequence} possui quitação histórica registrada.",
+            )
+        has_alloc = (
+            db.scalar(
+                select(InvoiceAllocationRecord.id)
+                .where(InvoiceAllocationRecord.installment_id == inst.id)
+                .limit(1)
+            )
+            is not None
+        )
+        if has_alloc:
+            return (
+                "ANTICIPATION_REVERSAL_BLOCKED_HAS_PAYMENTS",
+                f"A parcela {it.sequence} já possui pagamentos de fatura alocados.",
+            )
+
+        from_inv = db.get(InvoiceRecord, it.from_invoice_id)
+        if from_inv is None:
+            return (
+                "ANTICIPATION_REVERSAL_BLOCKED_ORIGIN_MISSING",
+                f"A fatura de origem ({it.from_cycle}) não existe mais.",
+            )
+        origin_has_pay = (
+            db.scalar(
+                select(InvoicePaymentRecord.id).where(InvoicePaymentRecord.invoice_id == it.from_invoice_id).limit(1)
+            )
+            is not None
+        )
+        origin_sum = inv_summaries.get(it.from_invoice_id)
+        if origin_has_pay or (origin_sum is not None and origin_sum.status == InvoiceStatus.PAID):
+            return (
+                "ANTICIPATION_REVERSAL_BLOCKED_ORIGIN_INVOICE_PAID",
+                f"A fatura de origem ({it.from_cycle}) já possui pagamento ou está quitada; não é seguro devolver a parcela {it.sequence}.",
+            )
+
+    # Check subsequent adjustments on target invoice for this purchase
+    other_adjs = db.scalars(
+        select(CreditAdjustmentRecord).where(
+            CreditAdjustmentRecord.purchase_id == ant.purchase_id,
+            CreditAdjustmentRecord.invoice_id == ant.target_invoice_id,
+        )
+    ).all()
+    external_adjs = [a for a in other_adjs if a.anticipation_id != ant.id]
+    for adj in external_adjs:
+        if adj.installment_id in anticipated_inst_ids:
+            return (
+                "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS",
+                "Existem estornos ou ajustes posteriores vinculados às parcelas antecipadas na fatura de destino.",
+            )
+    untargeted_external_cents = sum(a.amount_cents for a in external_adjs if a.installment_id is None)
+    if untargeted_external_cents > 0:
+        remaining_in_target = sum(
+            i.amount_cents
+            for i in db.scalars(
+                select(CreditInstallmentRecord).where(
+                    CreditInstallmentRecord.purchase_id == ant.purchase_id,
+                    CreditInstallmentRecord.invoice_id == ant.target_invoice_id,
+                )
+            ).all()
+            if i.id not in anticipated_inst_ids
+        )
+        if untargeted_external_cents > remaining_in_target:
+            return (
+                "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS",
+                "Existem estornos na fatura de destino cujo valor depende das parcelas antecipadas.",
+            )
+
+    return None
+
+
+def evaluate_loan_anticipation_reversal_block(
+    db: Session,
+    ant: LoanInstallmentAnticipationRecord,
+) -> tuple[str, str] | None:
+    """
+    Returns (error_code, message) if reversing a partial loan anticipation is unsafe, or None if safe.
+    """
+    if ant.status != AnticipationStatus.ACTIVE.value:
+        return ("ANTICIPATION_ALREADY_REVERSED", "Esta antecipação já foi revertida.")
+
+    acc = db.get(AccountRecord, ant.account_id)
+    if acc is None:
+        return ("ANTICIPATION_REVERSAL_BLOCKED_ACCOUNT_MISSING", "A conta pagadora vinculada não foi encontrada.")
+    if acc.archived:
+        return (
+            "ANTICIPATION_REVERSAL_BLOCKED_ACCOUNT_ARCHIVED",
+            "A conta pagadora está arquivada. Desarquive a conta antes de desfazer a antecipação.",
+        )
+
+    items = db.scalars(
+        select(LoanInstallmentAnticipationItemRecord)
+        .where(LoanInstallmentAnticipationItemRecord.anticipation_id == ant.id)
+        .order_by(LoanInstallmentAnticipationItemRecord.sequence.asc())
+    ).all()
+    if not items:
+        return ("ANTICIPATION_INVALID", "Antecipação sem parcelas registradas.")
+
+    ant_created = ensure_utc(ant.created_at)
+    for it in items:
+        inst = db.get(LoanInstallmentRecord, it.installment_id)
+        if inst is None:
+            return (
+                "ANTICIPATION_REVERSAL_BLOCKED_INCONSISTENT",
+                f"A parcela {it.sequence} não foi encontrada.",
+            )
+        if it.payment_id is not None:
+            pay = db.get(LoanPaymentRecord, it.payment_id)
+            if pay is None or pay.anticipation_id != ant.id:
+                return (
+                    "ANTICIPATION_REVERSAL_BLOCKED_INCONSISTENT",
+                    f"O pagamento da parcela {it.sequence} foi alterado ou removido externamente.",
+                )
+            if it.cash_transaction_id is None or db.get(TransactionRecord, it.cash_transaction_id) is None:
+                return (
+                    "ANTICIPATION_REVERSAL_BLOCKED_INCONSISTENT",
+                    f"A transação de caixa da parcela {it.sequence} não foi encontrada.",
+                )
+        if it.adjustment_id is not None:
+            adj = db.get(LoanAdjustmentRecord, it.adjustment_id)
+            if adj is None or adj.anticipation_id != ant.id:
+                return (
+                    "ANTICIPATION_REVERSAL_BLOCKED_INCONSISTENT",
+                    f"O desconto da parcela {it.sequence} foi alterado ou removido externamente.",
+                )
+        # Check for subsequent independent payments or adjustments on the same installment
+        for other_pay in db.scalars(
+            select(LoanPaymentRecord).where(LoanPaymentRecord.installment_id == it.installment_id)
+        ).all():
+            if other_pay.anticipation_id != ant.id and ensure_utc(other_pay.created_at) >= ant_created:
+                return (
+                    "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY",
+                    f"A parcela {it.sequence} possui pagamento posterior à antecipação.",
+                )
+        for other_adj in db.scalars(
+            select(LoanAdjustmentRecord).where(LoanAdjustmentRecord.installment_id == it.installment_id)
+        ).all():
+            if other_adj.anticipation_id != ant.id and ensure_utc(other_adj.created_at) >= ant_created:
+                return (
+                    "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY",
+                    f"A parcela {it.sequence} possui ajuste posterior à antecipação.",
+                )
+
+    return None
+
+
 def _delete_credit_purchase_cascade(
     db: Session,
     *,
@@ -641,12 +839,37 @@ def _delete_credit_purchase_cascade(
             "Não é possível remover ou reverter compra no cartão com pagamentos de fatura registrados. Estorne os pagamentos primeiro.",
             entity_refs=[("credit_purchase", purchase.id)],
         )
+    ants = db.scalars(
+        select(CreditInstallmentAnticipationRecord).where(
+            CreditInstallmentAnticipationRecord.purchase_id == purchase.id
+        )
+    ).all()
+    if any(a.status == AnticipationStatus.ACTIVE.value for a in ants):
+        raise CommandSemanticConflictError(
+            "PURCHASE_HAS_ACTIVE_ANTICIPATION",
+            "Esta compra possui antecipação de parcelas ativa. Reverta a antecipação antes de excluir a compra.",
+            entity_refs=[("credit_purchase", purchase.id)],
+        )
     for adj in db.scalars(
         select(CreditAdjustmentRecord).where(CreditAdjustmentRecord.purchase_id == purchase.id)
     ).all():
         aid = adj.id
         db.delete(adj)
         collector.delete("credit_adjustment", aid)
+    db.flush()
+    for ant in ants:
+        for ait in db.scalars(
+            select(CreditInstallmentAnticipationItemRecord).where(
+                CreditInstallmentAnticipationItemRecord.anticipation_id == ant.id
+            )
+        ).all():
+            ait_id = ait.id
+            db.delete(ait)
+            collector.delete("credit_installment_anticipation_item", ait_id)
+        db.flush()
+        ant_id = ant.id
+        db.delete(ant)
+        collector.delete("credit_installment_anticipation", ant_id)
     db.flush()
     for inst in insts:
         iid = inst.id
@@ -1617,7 +1840,33 @@ def dispatch_command(
             ).all():
                 adj_by_invoice_id[adj.invoice_id] = adj_by_invoice_id.get(adj.invoice_id, 0) + adj.amount_cents
 
+            active_cc_ants = db.scalars(
+                select(CreditInstallmentAnticipationRecord).where(
+                    CreditInstallmentAnticipationRecord.purchase_id == purchase_id,
+                    CreditInstallmentAnticipationRecord.status == AnticipationStatus.ACTIVE.value,
+                )
+            ).all()
+            active_cc_ant_ids = [a.id for a in active_cc_ants]
+            anticipated_inst_ids: set[str] = (
+                set(
+                    db.scalars(
+                        select(CreditInstallmentAnticipationItemRecord.installment_id).where(
+                            CreditInstallmentAnticipationItemRecord.anticipation_id.in_(active_cc_ant_ids)
+                        )
+                    ).all()
+                )
+                if active_cc_ant_ids
+                else set()
+            )
+
             if structural:
+                if active_cc_ants:
+                    raise CommandSemanticConflictError(
+                        "PURCHASE_HAS_ACTIVE_ANTICIPATION",
+                        "Esta compra possui antecipação de parcelas ativa. Reverta a antecipação antes de alterar a estrutura da compra.",
+                        entity_refs=[("credit_purchase", purchase_id)]
+                        + [("credit_installment_anticipation", a.id) for a in active_cc_ants],
+                    )
                 if has_any_payments or bool(paid_invoice_ids):
                     raise CommandValidationError(
                         "PURCHASE_HAS_PAYMENTS",
@@ -1708,6 +1957,12 @@ def dispatch_command(
                     else []
                 )
                 for inst, new_amt in changed_pairs:
+                    if inst.id in anticipated_inst_ids:
+                        raise CommandSemanticConflictError(
+                            "INSTALLMENT_ANTICIPATED_LOCKED",
+                            f"A parcela {inst.sequence}/{prev.installment_count} está vinculada a uma antecipação ativa. Reverta a antecipação antes de alterar seu valor.",
+                            entity_refs=[("credit_purchase", purchase_id), ("credit_installment", inst.id)],
+                        )
                     alloc_paid = alloc_by_inst_id.get(inst.id, 0)
                     if alloc_paid > 0:
                         raise CommandValidationError(
@@ -1818,6 +2073,17 @@ def dispatch_command(
                 "PURCHASE_HAS_PAYMENTS",
                 "Não é possível excluir compra com pagamentos de fatura registrados. Estorne os pagamentos primeiro.",
             )
+        ants = db.scalars(
+            select(CreditInstallmentAnticipationRecord).where(
+                CreditInstallmentAnticipationRecord.purchase_id == purchase_id
+            )
+        ).all()
+        if any(a.status == AnticipationStatus.ACTIVE.value for a in ants):
+            raise CommandSemanticConflictError(
+                "PURCHASE_HAS_ACTIVE_ANTICIPATION",
+                "Não é possível excluir compra com antecipação de parcelas ativa. Reverta a antecipação primeiro.",
+                entity_refs=[("credit_purchase", purchase_id)],
+            )
         for occ in db.scalars(
             select(RecurringOccurrenceRecord).where(
                 RecurringOccurrenceRecord.realized_source_type == "CREDIT_PURCHASE",
@@ -1837,6 +2103,20 @@ def dispatch_command(
             db.delete(adj)
             collector.delete("credit_adjustment", aid)
         db.flush()
+        for ant in ants:
+            for ait in db.scalars(
+                select(CreditInstallmentAnticipationItemRecord).where(
+                    CreditInstallmentAnticipationItemRecord.anticipation_id == ant.id
+                )
+            ).all():
+                ait_id = ait.id
+                db.delete(ait)
+                collector.delete("credit_installment_anticipation_item", ait_id)
+            db.flush()
+            ant_id = ant.id
+            db.delete(ant)
+            collector.delete("credit_installment_anticipation", ant_id)
+        db.flush()
         for inst in insts:
             iid = inst.id
             db.delete(inst)
@@ -1845,6 +2125,365 @@ def dispatch_command(
         db.delete(purchase)
         db.flush()
         collector.delete("credit_purchase", purchase_id)
+        return collector
+
+    if command == "creditPurchase.anticipateInstallments":
+        ant_id = _req_uuid(payload, "id")
+        purchase_id = _req_uuid(payload, "purchaseId")
+        raw_inst_ids = _opt_uuid_list(payload, "installmentIds")
+        if not raw_inst_ids:
+            raise CommandValidationError(
+                "EMPTY_INSTALLMENT_SELECTION",
+                "Selecione ao menos uma parcela futura elegível para antecipar.",
+            )
+        if len(raw_inst_ids) != len(set(raw_inst_ids)):
+            raise CommandValidationError(
+                "DUPLICATE_INSTALLMENT_SELECTION",
+                "A seleção contém parcelas duplicadas.",
+            )
+        target_cycle = _req_ym(payload, "targetCycle")
+        target_inv_cand_id = _opt_uuid(payload, "targetInvoiceCandidateId")
+        raw_disc = payload.get("discountCents", "0")
+        discount_cents = _req_cents({"discountCents": "0" if raw_disc is None else raw_disc}, "discountCents")
+        if discount_cents < 0:
+            raise CommandValidationError(
+                "INVALID_DISCOUNT",
+                "O desconto de antecipação não pode ser negativo.",
+            )
+        ant_date = _req_date(payload, "date")
+        if ant_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da antecipação não pode ser futura.")
+        note = _opt_str(payload, "note", max_len=500)
+        confirm_closed = _opt_strict_bool(payload, "confirmClosedInvoiceAdjustment", default=False)
+
+        raw_items_meta = payload.get("items")
+        item_id_map: dict[str, tuple[str, str | None]] = {}
+        if raw_items_meta is not None:
+            if not isinstance(raw_items_meta, list):
+                raise CommandValidationError("VALIDATION_ERROR", "Campo 'items' deve ser uma lista.")
+            for raw_it in raw_items_meta:
+                if not isinstance(raw_it, dict):
+                    raise CommandValidationError("VALIDATION_ERROR", "Cada item de 'items' deve ser um objeto.")
+                i_inst_id = _req_uuid(raw_it, "installmentId")
+                i_row_id = _opt_uuid(raw_it, "id") or str(uuid.uuid4())
+                i_adj_id = _opt_uuid(raw_it, "adjustmentId")
+                item_id_map[i_inst_id] = (i_row_id, i_adj_id)
+
+        if db.get(CreditInstallmentAnticipationRecord, ant_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "Antecipação já existe.")
+        purchase = db.get(CreditPurchaseRecord, purchase_id)
+        if purchase is None:
+            raise CommandValidationError("PURCHASE_NOT_FOUND", "Compra no cartão não encontrada.")
+        card = db.get(CreditCardRecord, purchase.card_id)
+        if card is None:
+            raise CommandValidationError("CARD_NOT_FOUND", "Cartão da compra não encontrado.")
+
+        snap = load_consistent_snapshot(db)
+        inv_summaries = {s.invoice.id: s for s in CreditCardEngine.build_invoice_summaries(snap, today)}
+        purchase_summary = next(
+            (ps for ps in CreditCardEngine.build_purchase_summaries(snap, today) if ps.purchase.id == purchase_id),
+            None,
+        )
+        if purchase_summary is None:
+            raise CommandValidationError("PURCHASE_NOT_FOUND", "Resumo da compra não encontrado.")
+
+        inst_status_by_id = {it.installment.id: it for it in purchase_summary.installments}
+
+        active_ant_inst_ids = {
+            row.installment_id
+            for row in db.scalars(
+                select(CreditInstallmentAnticipationItemRecord)
+                .join(
+                    CreditInstallmentAnticipationRecord,
+                    CreditInstallmentAnticipationItemRecord.anticipation_id == CreditInstallmentAnticipationRecord.id,
+                )
+                .where(
+                    CreditInstallmentAnticipationRecord.purchase_id == purchase_id,
+                    CreditInstallmentAnticipationRecord.status == AnticipationStatus.ACTIVE.value,
+                )
+            ).all()
+        }
+
+        for iid in raw_inst_ids:
+            inst_status = inst_status_by_id.get(iid)
+            if inst_status is None:
+                existing_other = db.get(CreditInstallmentRecord, iid)
+                if existing_other is not None:
+                    raise CommandValidationError(
+                        "INSTALLMENT_PURCHASE_MISMATCH",
+                        "Uma das parcelas selecionadas não pertence à compra informada.",
+                        details={"installmentId": iid},
+                    )
+                raise CommandValidationError(
+                    "INSTALLMENT_NOT_FOUND",
+                    "Parcela selecionada não encontrada.",
+                    details={"installmentId": iid},
+                )
+            if iid in active_ant_inst_ids:
+                raise CommandSemanticConflictError(
+                    "INSTALLMENT_ALREADY_ANTICIPATED",
+                    f"A parcela {inst_status.installment.sequence}/{purchase.installment_count} já foi antecipada em uma operação ativa.",
+                    entity_refs=[("credit_purchase", purchase_id), ("credit_installment", iid)],
+                )
+            if inst_status.is_paid:
+                raise CommandValidationError(
+                    "INSTALLMENT_ALREADY_PAID",
+                    f"A parcela {inst_status.installment.sequence}/{purchase.installment_count} já está quitada e não pode ser antecipada.",
+                    details={"installmentId": iid, "sequence": inst_status.installment.sequence},
+                )
+            if inst_status.historical_paid_cents > 0 or inst_status.allocated_paid_cents > 0:
+                raise CommandValidationError(
+                    "INSTALLMENT_PARTIALLY_PAID",
+                    f"A parcela {inst_status.installment.sequence}/{purchase.installment_count} está parcialmente paga e não pode ser antecipada.",
+                    details={"installmentId": iid, "sequence": inst_status.installment.sequence},
+                )
+            if inst_status.adjusted_cents > 0:
+                raise CommandValidationError(
+                    "INSTALLMENT_HAS_ADJUSTMENTS",
+                    f"A parcela {inst_status.installment.sequence}/{purchase.installment_count} já possui estorno ou ajuste vinculado.",
+                    details={"installmentId": iid, "sequence": inst_status.installment.sequence},
+                )
+            src_inv_sum = inv_summaries.get(inst_status.invoice.id)
+            if src_inv_sum is not None and src_inv_sum.cash_paid_cents > 0:
+                raise CommandValidationError(
+                    "SOURCE_INVOICE_HAS_PAYMENTS",
+                    f"A fatura de origem ({inst_status.invoice.cycle}) da parcela {inst_status.installment.sequence} já possui pagamento registrado.",
+                    details={"installmentId": iid, "invoiceId": inst_status.invoice.id},
+                )
+            if target_cycle >= inst_status.invoice.cycle:
+                raise CommandValidationError(
+                    "INVALID_TARGET_CYCLE",
+                    f"A fatura de destino ({target_cycle}) deve ser anterior à fatura de origem ({inst_status.invoice.cycle}) da parcela {inst_status.installment.sequence}.",
+                    details={
+                        "installmentId": iid,
+                        "originCycle": str(inst_status.invoice.cycle),
+                        "targetCycle": str(target_cycle),
+                    },
+                )
+
+        target_window = CreditCardEngine.compute_cycle_window(target_cycle, card.closing_day, card.due_day)
+        if target_window.closing_date < purchase.date:
+            raise CommandValidationError(
+                "TARGET_INVOICE_BEFORE_PURCHASE",
+                f"A fatura de destino ({target_cycle}) fechou antes da data da compra ({format_date_br(purchase.date)}).",
+                details={"targetCycle": str(target_cycle), "purchaseDate": purchase.date.isoformat()},
+            )
+
+        existing_target_inv = db.scalar(
+            select(InvoiceRecord).where(InvoiceRecord.card_id == card.id, InvoiceRecord.cycle == str(target_cycle))
+        )
+        if existing_target_inv is not None:
+            if existing_target_inv.card_id != purchase.card_id:
+                raise CommandValidationError("INVOICE_CARD_MISMATCH", "Fatura de destino pertence a outro cartão.")
+            target_inv_sum = inv_summaries.get(existing_target_inv.id)
+            if target_inv_sum is not None:
+                if target_inv_sum.status == InvoiceStatus.PAID:
+                    raise CommandValidationError(
+                        "TARGET_INVOICE_ALREADY_PAID",
+                        f"A fatura de destino ({target_cycle}) já está integralmente quitada.",
+                        details={"targetInvoiceId": existing_target_inv.id, "targetCycle": str(target_cycle)},
+                    )
+                if target_inv_sum.cash_paid_cents > 0:
+                    raise CommandValidationError(
+                        "TARGET_INVOICE_HAS_PAYMENTS",
+                        f"A fatura de destino ({target_cycle}) já possui pagamentos registrados. Escolha uma fatura sem pagamentos ou estorne o pagamento primeiro.",
+                        details={"targetInvoiceId": existing_target_inv.id, "targetCycle": str(target_cycle)},
+                    )
+            target_is_closed = existing_target_inv.closing_date <= today
+        else:
+            target_is_closed = target_window.closing_date <= today
+
+        if target_is_closed and not confirm_closed:
+            raise CommandValidationError(
+                "CONFIRMATION_REQUIRED_CLOSED_INVOICE",
+                f"A fatura de destino ({target_cycle}) já está fechada. Confirme explicitamente para antecipar para esta fatura.",
+                details={
+                    "targetCycle": str(target_cycle),
+                    "confirmationField": "confirmClosedInvoiceAdjustment",
+                },
+            )
+
+        nominal_total = sum(inst_status_by_id[iid].installment.amount_cents for iid in raw_inst_ids)
+        if discount_cents > nominal_total:
+            raise CommandValidationError(
+                "INVALID_DISCOUNT",
+                f"O desconto ({format_brl(discount_cents)}) não pode exceder o valor nominal antecipado ({format_brl(nominal_total)}).",
+                details={"nominalTotalCents": str(nominal_total), "discountCents": str(discount_cents)},
+            )
+
+        plan = CreditCardEngine.plan_installment_anticipation(
+            purchase_summary=purchase_summary,
+            installment_ids=raw_inst_ids,
+            target_cycle=target_cycle,
+            discount_cents=discount_cents,
+        )
+
+        # Create or reuse target invoice
+        if existing_target_inv is not None:
+            target_inv = existing_target_inv
+        else:
+            cand_id = target_inv_cand_id or str(uuid.uuid4())
+            if db.get(InvoiceRecord, cand_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", f"ID de fatura já existe: {cand_id}")
+            target_inv = InvoiceRecord(
+                id=cand_id,
+                card_id=card.id,
+                cycle=str(target_cycle),
+                closing_date=target_window.closing_date,
+                due_date=target_window.due_date,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(target_inv)
+            db.flush()
+            collector.upsert("invoice", target_inv)
+
+        ant_rec = CreditInstallmentAnticipationRecord(
+            id=ant_id,
+            purchase_id=purchase.id,
+            card_id=card.id,
+            target_invoice_id=target_inv.id,
+            target_cycle=str(target_cycle),
+            date=ant_date,
+            nominal_total_cents=plan.nominal_total_cents,
+            discount_cents=plan.discount_cents,
+            net_total_cents=plan.net_total_cents,
+            note=note,
+            status=AnticipationStatus.ACTIVE.value,
+            reversed_at=None,
+            reversal_reason=None,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(ant_rec)
+        db.flush()
+        collector.upsert("credit_installment_anticipation", ant_rec)
+
+        discount_reason = note or f"Desconto de antecipação de parcelas ({target_cycle})"
+        for plan_item in plan.items:
+            inst_rec = db.get(CreditInstallmentRecord, plan_item.installment_id)
+            assert inst_rec is not None
+            inst_rec.invoice_id = target_inv.id
+            inst_rec.updated_at = now
+            db.flush()
+            collector.upsert("credit_installment", inst_rec)
+
+            row_id, cand_adj_id = item_id_map.get(plan_item.installment_id, (str(uuid.uuid4()), None))
+            if db.get(CreditInstallmentAnticipationItemRecord, row_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", f"ID de item de antecipação já existe: {row_id}")
+            item_rec = CreditInstallmentAnticipationItemRecord(
+                id=row_id,
+                anticipation_id=ant_rec.id,
+                installment_id=plan_item.installment_id,
+                sequence=plan_item.sequence,
+                from_invoice_id=plan_item.from_invoice_id,
+                from_cycle=str(plan_item.from_cycle),
+                to_invoice_id=target_inv.id,
+                to_cycle=str(target_cycle),
+                nominal_amount_cents=plan_item.nominal_amount_cents,
+                discount_allocated_cents=plan_item.discount_allocated_cents,
+                net_amount_cents=plan_item.net_amount_cents,
+                created_at=now,
+            )
+            db.add(item_rec)
+            db.flush()
+            collector.upsert("credit_installment_anticipation_item", item_rec)
+
+            if plan_item.discount_allocated_cents > 0:
+                adj_id = cand_adj_id or str(uuid.uuid4())
+                if db.get(CreditAdjustmentRecord, adj_id) is not None:
+                    raise CommandValidationError("DUPLICATE_ID", f"ID de ajuste já existe: {adj_id}")
+                adj_rec = CreditAdjustmentRecord(
+                    id=adj_id,
+                    purchase_id=purchase.id,
+                    invoice_id=target_inv.id,
+                    installment_id=plan_item.installment_id,
+                    anticipation_id=ant_rec.id,
+                    kind=CreditAdjustmentKind.ANTICIPATION_DISCOUNT.value,
+                    amount_cents=plan_item.discount_allocated_cents,
+                    date=ant_date,
+                    reason=discount_reason,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(adj_rec)
+                db.flush()
+                collector.upsert("credit_adjustment", adj_rec)
+
+        return collector
+
+    if command == "creditPurchase.reverseAnticipation":
+        ant_id = _req_uuid(payload, "anticipationId")
+        purchase_id_opt = _opt_uuid(payload, "purchaseId")
+        reason = _opt_str(payload, "reason", max_len=500)
+        confirm_closed = _opt_strict_bool(payload, "confirmClosedInvoiceAdjustment", default=False)
+
+        ant = db.get(CreditInstallmentAnticipationRecord, ant_id)
+        if ant is None:
+            raise CommandValidationError("ANTICIPATION_NOT_FOUND", "Antecipação não encontrada.")
+        if purchase_id_opt is not None and ant.purchase_id != purchase_id_opt:
+            raise CommandValidationError(
+                "ANTICIPATION_PURCHASE_MISMATCH",
+                "A antecipação informada não pertence a esta compra.",
+            )
+
+        block = evaluate_credit_anticipation_reversal_block(db, ant, today)
+        if block is not None:
+            code, msg = block
+            raise CommandSemanticConflictError(
+                code,
+                msg,
+                entity_refs=[("credit_installment_anticipation", ant.id), ("credit_purchase", ant.purchase_id)],
+            )
+
+        items = db.scalars(
+            select(CreditInstallmentAnticipationItemRecord)
+            .where(CreditInstallmentAnticipationItemRecord.anticipation_id == ant.id)
+            .order_by(CreditInstallmentAnticipationItemRecord.sequence.asc())
+        ).all()
+
+        affected_invoice_ids = {ant.target_invoice_id} | {it.from_invoice_id for it in items}
+        closed_cycles: list[str] = []
+        for inv_id in affected_invoice_ids:
+            inv_rec = db.get(InvoiceRecord, inv_id)
+            if inv_rec is not None and inv_rec.closing_date <= today:
+                closed_cycles.append(inv_rec.cycle)
+        if closed_cycles and not confirm_closed:
+            raise CommandValidationError(
+                "CONFIRMATION_REQUIRED_CLOSED_INVOICE",
+                "Desfazer antecipação envolvendo faturas já fechadas exige confirmação explícita.",
+                details={
+                    "affectedCycles": sorted(set(closed_cycles)),
+                    "confirmationField": "confirmClosedInvoiceAdjustment",
+                },
+            )
+
+        # Delete ONLY discount adjustments created by this anticipation
+        ant_adjs = db.scalars(
+            select(CreditAdjustmentRecord).where(CreditAdjustmentRecord.anticipation_id == ant.id)
+        ).all()
+        for adj in ant_adjs:
+            aid = adj.id
+            db.delete(adj)
+            collector.delete("credit_adjustment", aid)
+        db.flush()
+
+        # Restore each installment to its original invoice
+        for it in items:
+            inst = db.get(CreditInstallmentRecord, it.installment_id)
+            assert inst is not None
+            inst.invoice_id = it.from_invoice_id
+            inst.updated_at = now
+            db.flush()
+            collector.upsert("credit_installment", inst)
+
+        # Non-destructive history update
+        ant.status = AnticipationStatus.REVERSED.value
+        ant.reversed_at = now
+        ant.reversal_reason = reason
+        ant.updated_at = now
+        db.flush()
+        collector.upsert("credit_installment_anticipation", ant)
         return collector
 
     if command == "invoice.pay":
@@ -1979,6 +2618,9 @@ def dispatch_command(
             id=adj_id,
             purchase_id=purchase_id,
             invoice_id=invoice_id,
+            installment_id=_opt_uuid(payload, "installmentId"),
+            anticipation_id=None,
+            kind=CreditAdjustmentKind.REFUND.value,
             amount_cents=amount,
             date=adj_date,
             reason=reason,
@@ -2115,6 +2757,24 @@ def dispatch_command(
         inst = db.get(LoanInstallmentRecord, inst_id)
         if inst is None:
             raise CommandValidationError("INSTALLMENT_NOT_FOUND", "Parcela não encontrada.")
+        active_ant_for_inst = db.scalar(
+            select(LoanInstallmentAnticipationItemRecord.id)
+            .join(
+                LoanInstallmentAnticipationRecord,
+                LoanInstallmentAnticipationItemRecord.anticipation_id == LoanInstallmentAnticipationRecord.id,
+            )
+            .where(
+                LoanInstallmentAnticipationItemRecord.installment_id == inst_id,
+                LoanInstallmentAnticipationRecord.status == AnticipationStatus.ACTIVE.value,
+            )
+            .limit(1)
+        )
+        if active_ant_for_inst is not None:
+            raise CommandSemanticConflictError(
+                "INSTALLMENT_BELONGS_TO_ANTICIPATION",
+                "Esta parcela foi quitada por uma antecipação agrupada ativa. Desfaça a antecipação antes de editar a parcela.",
+                entity_refs=[("loan_installment", inst_id)],
+            )
         paid = (
             sum(
                 p.amount_cents
@@ -2230,6 +2890,17 @@ def dispatch_command(
         pay = db.get(LoanPaymentRecord, payment_id)
         if pay is None:
             raise CommandValidationError("PAYMENT_NOT_FOUND", "Pagamento não encontrado.")
+        if pay.anticipation_id is not None:
+            ant_ref = db.get(LoanInstallmentAnticipationRecord, pay.anticipation_id)
+            if ant_ref is not None and ant_ref.status == AnticipationStatus.ACTIVE.value:
+                raise CommandSemanticConflictError(
+                    "PAYMENT_BELONGS_TO_ANTICIPATION",
+                    "Este pagamento faz parte de uma antecipação agrupada de parcelas. Use 'Desfazer antecipação' para reverter toda a operação com segurança.",
+                    entity_refs=[
+                        ("loan_payment", payment_id),
+                        ("loan_installment_anticipation", ant_ref.id),
+                    ],
+                )
         tx_id = pay.cash_transaction_id
         db.delete(pay)
         db.flush()
@@ -2334,6 +3005,269 @@ def dispatch_command(
             collector.upsert("loan_adjustment", adj)
         return collector
 
+    if command == "loan.anticipateInstallments":
+        ant_id = _req_uuid(payload, "id")
+        loan_id = _req_uuid(payload, "loanId")
+        acc_id = _req_uuid(payload, "accountId")
+        raw_inst_ids = _opt_uuid_list(payload, "installmentIds")
+        if not raw_inst_ids:
+            raise CommandValidationError(
+                "EMPTY_INSTALLMENT_SELECTION",
+                "Selecione ao menos uma parcela em aberto para antecipar.",
+            )
+        if len(raw_inst_ids) != len(set(raw_inst_ids)):
+            raise CommandValidationError(
+                "DUPLICATE_INSTALLMENT_SELECTION",
+                "A seleção contém parcelas duplicadas.",
+            )
+        actual_pay = _req_cents(payload, "actualPayCents", positive=True)
+        ant_date = _req_date(payload, "date")
+        if ant_date > today:
+            raise CommandValidationError("FUTURE_DATE_NOT_ALLOWED", "A data da antecipação não pode ser futura.")
+        ant_time = parse_opt_time(payload.get("time"))
+        note = _opt_str(payload, "note", max_len=500)
+        reason_label = note or "Antecipação parcial de parcelas"
+
+        raw_items_meta = payload.get("items")
+        item_ids_map: dict[str, tuple[str, str | None, str | None, str | None]] = {}
+        if raw_items_meta is not None:
+            if not isinstance(raw_items_meta, list):
+                raise CommandValidationError("VALIDATION_ERROR", "Campo 'items' deve ser uma lista.")
+            for raw_it in raw_items_meta:
+                if not isinstance(raw_it, dict):
+                    raise CommandValidationError("VALIDATION_ERROR", "Cada item de 'items' deve ser um objeto.")
+                i_inst_id = _req_uuid(raw_it, "installmentId")
+                i_row_id = _opt_uuid(raw_it, "id") or str(uuid.uuid4())
+                i_pay_id = _opt_uuid(raw_it, "paymentId")
+                i_tx_id = _opt_uuid(raw_it, "cashTransactionId")
+                i_adj_id = _opt_uuid(raw_it, "adjustmentId")
+                item_ids_map[i_inst_id] = (i_row_id, i_pay_id, i_tx_id, i_adj_id)
+
+        if db.get(LoanInstallmentAnticipationRecord, ant_id) is not None:
+            raise CommandValidationError("DUPLICATE_ID", "Antecipação de empréstimo já existe.")
+        acc = db.get(AccountRecord, acc_id)
+        if acc is None:
+            raise CommandValidationError("ACCOUNT_NOT_FOUND", "Conta pagadora não encontrada.")
+        if acc.archived:
+            raise CommandValidationError("ACCOUNT_ARCHIVED", "Selecione uma conta pagadora ativa.")
+        if ant_date < acc.opening_date:
+            raise CommandValidationError(
+                "BEFORE_OPENING_DATE",
+                f"Data anterior ao saldo inicial da conta ({format_date_br(acc.opening_date)}).",
+            )
+
+        snap = load_consistent_snapshot(db)
+        loan_summary = next((ls for ls in LoanEngine.build_loan_summaries(snap, today) if ls.loan.id == loan_id), None)
+        if loan_summary is None:
+            raise CommandValidationError("LOAN_NOT_FOUND", "Empréstimo não encontrado.")
+
+        inst_by_id = {i.installment.id: i for i in loan_summary.installments}
+        for iid in raw_inst_ids:
+            inst_sum = inst_by_id.get(iid)
+            if inst_sum is None:
+                existing_other = db.get(LoanInstallmentRecord, iid)
+                if existing_other is not None:
+                    raise CommandValidationError(
+                        "INSTALLMENT_LOAN_MISMATCH",
+                        "Uma das parcelas selecionadas não pertence a este empréstimo.",
+                        details={"installmentId": iid},
+                    )
+                raise CommandValidationError(
+                    "INSTALLMENT_NOT_FOUND",
+                    "Parcela de empréstimo não encontrada.",
+                    details={"installmentId": iid},
+                )
+            if inst_sum.remaining_cents <= 0:
+                raise CommandValidationError(
+                    "INSTALLMENT_ALREADY_PAID",
+                    f"A parcela {inst_sum.installment.sequence}/{loan_summary.total_installment_count} já está quitada.",
+                    details={"installmentId": iid, "sequence": inst_sum.installment.sequence},
+                )
+
+        nominal_total = sum(inst_by_id[iid].remaining_cents for iid in raw_inst_ids)
+        if actual_pay > nominal_total:
+            raise CommandValidationError(
+                "INVALID_DISCOUNT",
+                f"O valor efetivamente pago ({format_brl(actual_pay)}) não pode exceder a soma das parcelas selecionadas ({format_brl(nominal_total)}).",
+                details={"nominalTotalCents": str(nominal_total), "actualPayCents": str(actual_pay)},
+            )
+
+        plan = LoanEngine.plan_partial_anticipation(loan_summary, raw_inst_ids, actual_pay)
+
+        ant_rec = LoanInstallmentAnticipationRecord(
+            id=ant_id,
+            loan_id=loan_id,
+            account_id=acc_id,
+            date=ant_date,
+            time=ant_time,
+            nominal_total_cents=plan.nominal_total_cents,
+            actual_pay_cents=plan.actual_pay_cents,
+            discount_cents=plan.total_discount_cents,
+            note=note,
+            status=AnticipationStatus.ACTIVE.value,
+            reversed_at=None,
+            reversal_reason=None,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(ant_rec)
+        db.flush()
+        collector.upsert("loan_installment_anticipation", ant_rec)
+
+        for p_item in plan.items:
+            row_id, cand_pay_id, cand_tx_id, cand_adj_id = item_ids_map.get(
+                p_item.installment_id, (str(uuid.uuid4()), None, None, None)
+            )
+            if db.get(LoanInstallmentAnticipationItemRecord, row_id) is not None:
+                raise CommandValidationError("DUPLICATE_ID", f"ID de item de antecipação já existe: {row_id}")
+
+            created_pay_id: str | None = None
+            created_tx_id: str | None = None
+            created_adj_id: str | None = None
+
+            if p_item.paid_cents > 0:
+                p_id = cand_pay_id or str(uuid.uuid4())
+                tx_id = cand_tx_id or str(uuid.uuid4())
+                if db.get(LoanPaymentRecord, p_id) is not None or db.get(TransactionRecord, tx_id) is not None:
+                    raise CommandValidationError("DUPLICATE_ID", "ID de pagamento ou transação já existe.")
+                tx = TransactionRecord(
+                    id=tx_id,
+                    type=TransactionType.LOAN_PAYMENT.value,
+                    direction=CashFlowDirection.OUT.value,
+                    description=f"Antecipação parcela {p_item.sequence}/{loan_summary.loan.installment_count} — {loan_summary.loan.name}",
+                    amount_cents=p_item.paid_cents,
+                    category_id=None,
+                    detail=None,
+                    date=ant_date,
+                    time=ant_time,
+                    note=reason_label,
+                    account_id=acc_id,
+                    source_type="LOAN_PAYMENT",
+                    source_id=p_id,
+                    created_at=now,
+                    updated_at=now,
+                )
+                pay = LoanPaymentRecord(
+                    id=p_id,
+                    installment_id=p_item.installment_id,
+                    account_id=acc_id,
+                    anticipation_id=ant_rec.id,
+                    amount_cents=p_item.paid_cents,
+                    date=ant_date,
+                    time=ant_time,
+                    cash_transaction_id=tx_id,
+                    note=reason_label,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(tx)
+                db.flush()
+                db.add(pay)
+                db.flush()
+                collector.upsert("transaction", tx)
+                collector.upsert("loan_payment", pay)
+                created_pay_id = p_id
+                created_tx_id = tx_id
+
+            if p_item.discount_cents > 0:
+                adj_id = cand_adj_id or str(uuid.uuid4())
+                if db.get(LoanAdjustmentRecord, adj_id) is not None:
+                    raise CommandValidationError("DUPLICATE_ID", f"ID de ajuste já existe: {adj_id}")
+                adj = LoanAdjustmentRecord(
+                    id=adj_id,
+                    loan_id=loan_id,
+                    installment_id=p_item.installment_id,
+                    anticipation_id=ant_rec.id,
+                    reduction_cents=p_item.discount_cents,
+                    date=ant_date,
+                    reason=reason_label,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(adj)
+                db.flush()
+                collector.upsert("loan_adjustment", adj)
+                created_adj_id = adj_id
+
+            item_rec = LoanInstallmentAnticipationItemRecord(
+                id=row_id,
+                anticipation_id=ant_rec.id,
+                installment_id=p_item.installment_id,
+                sequence=p_item.sequence,
+                due_date=p_item.due_date,
+                nominal_remaining_cents=p_item.nominal_remaining_cents,
+                paid_cents=p_item.paid_cents,
+                discount_cents=p_item.discount_cents,
+                payment_id=created_pay_id,
+                cash_transaction_id=created_tx_id,
+                adjustment_id=created_adj_id,
+                created_at=now,
+            )
+            db.add(item_rec)
+            db.flush()
+            collector.upsert("loan_installment_anticipation_item", item_rec)
+
+        return collector
+
+    if command == "loan.reverseAnticipation":
+        ant_id = _req_uuid(payload, "anticipationId")
+        loan_id_opt = _opt_uuid(payload, "loanId")
+        reason = _opt_str(payload, "reason", max_len=500)
+
+        ant = db.get(LoanInstallmentAnticipationRecord, ant_id)
+        if ant is None:
+            raise CommandValidationError("ANTICIPATION_NOT_FOUND", "Antecipação de empréstimo não encontrada.")
+        if loan_id_opt is not None and ant.loan_id != loan_id_opt:
+            raise CommandValidationError(
+                "ANTICIPATION_LOAN_MISMATCH",
+                "A antecipação informada não pertence a este empréstimo.",
+            )
+
+        block = evaluate_loan_anticipation_reversal_block(db, ant)
+        if block is not None:
+            code, msg = block
+            raise CommandSemanticConflictError(
+                code,
+                msg,
+                entity_refs=[("loan_installment_anticipation", ant.id), ("loan", ant.loan_id)],
+            )
+
+        # Delete ONLY payments, cash transactions, and discount adjustments belonging to this anticipation
+        ant_payments = db.scalars(
+            select(LoanPaymentRecord).where(LoanPaymentRecord.anticipation_id == ant.id)
+        ).all()
+        tx_ids_to_delete: list[str] = []
+        for pay in ant_payments:
+            pid = pay.id
+            tx_ids_to_delete.append(pay.cash_transaction_id)
+            db.delete(pay)
+            collector.delete("loan_payment", pid)
+        db.flush()
+        for tid in tx_ids_to_delete:
+            tx = db.get(TransactionRecord, tid)
+            if tx is not None:
+                db.delete(tx)
+                collector.delete("transaction", tid)
+        db.flush()
+
+        ant_adjs = db.scalars(
+            select(LoanAdjustmentRecord).where(LoanAdjustmentRecord.anticipation_id == ant.id)
+        ).all()
+        for adj in ant_adjs:
+            aid = adj.id
+            db.delete(adj)
+            collector.delete("loan_adjustment", aid)
+        db.flush()
+
+        # Non-destructive history update
+        ant.status = AnticipationStatus.REVERSED.value
+        ant.reversed_at = now
+        ant.reversal_reason = reason
+        ant.updated_at = now
+        db.flush()
+        collector.upsert("loan_installment_anticipation", ant)
+        return collector
+
     if command == "loan.delete":
         loan_id = _req_uuid(payload, "loanId")
         loan = db.get(LoanRecord, loan_id)
@@ -2348,10 +3282,33 @@ def dispatch_command(
                 "LOAN_HAS_PAYMENTS",
                 "Exclua os pagamentos vinculados a este empréstimo antes de removê-lo.",
             )
+        loan_ants = db.scalars(
+            select(LoanInstallmentAnticipationRecord).where(LoanInstallmentAnticipationRecord.loan_id == loan_id)
+        ).all()
+        if any(a.status == AnticipationStatus.ACTIVE.value for a in loan_ants):
+            raise CommandSemanticConflictError(
+                "LOAN_HAS_ACTIVE_ANTICIPATION",
+                "Este empréstimo possui antecipação ativa. Reverta a antecipação antes de excluí-lo.",
+                entity_refs=[("loan", loan_id)],
+            )
         for adj in db.scalars(select(LoanAdjustmentRecord).where(LoanAdjustmentRecord.loan_id == loan_id)).all():
             aid = adj.id
             db.delete(adj)
             collector.delete("loan_adjustment", aid)
+        db.flush()
+        for ant in loan_ants:
+            for ait in db.scalars(
+                select(LoanInstallmentAnticipationItemRecord).where(
+                    LoanInstallmentAnticipationItemRecord.anticipation_id == ant.id
+                )
+            ).all():
+                ait_id = ait.id
+                db.delete(ait)
+                collector.delete("loan_installment_anticipation_item", ait_id)
+            db.flush()
+            ant_id = ant.id
+            db.delete(ant)
+            collector.delete("loan_installment_anticipation", ant_id)
         db.flush()
         for inst in insts:
             iid = inst.id

@@ -10,7 +10,7 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 from app.domain.dates import DateRange, YearMonth
-from app.domain.enums import FinancialMode
+from app.domain.enums import CreditAdjustmentKind, FinancialMode
 from app.domain.finance.account_balance_engine import AccountBalanceEngine
 from app.domain.finance.credit_card_engine import CreditCardEngine
 from app.domain.finance.financial_report_engine import FinancialReportEngine, ReportFilter
@@ -416,10 +416,14 @@ def export_xlsx_bytes(snapshot: FinanceSnapshot, options: ReportExportOptions) -
         if _in_scope(ev.date, options)
     ]
 
-    # 19. Ajustes (estornos cartão + descontos empréstimo)
+    # 19. Ajustes (estornos/descontos cartão + descontos empréstimo)
     ajustes_rows = [
         [
-            _text_cell("CARTAO_ESTORNO"),
+            _text_cell(
+                "CARTAO_DESCONTO_ANTECIPACAO"
+                if a.kind == CreditAdjustmentKind.ANTICIPATION_DISCOUNT
+                else "CARTAO_ESTORNO"
+            ),
             _text_cell(a.id),
             _text_cell(a.date.isoformat()),
             _text_cell(purchase_map.get(a.purchase_id, a.purchase_id)),
@@ -430,7 +434,11 @@ def export_xlsx_bytes(snapshot: FinanceSnapshot, options: ReportExportOptions) -
         if _in_scope(a.date, options)
     ] + [
         [
-            _text_cell("EMPRESTIMO_DESCONTO"),
+            _text_cell(
+                "EMPRESTIMO_DESCONTO_ANTECIPACAO"
+                if la.anticipation_id is not None
+                else "EMPRESTIMO_DESCONTO"
+            ),
             _text_cell(la.id),
             _text_cell(la.date.isoformat()),
             _text_cell(loan_map.get(la.loan_id, la.loan_id)),

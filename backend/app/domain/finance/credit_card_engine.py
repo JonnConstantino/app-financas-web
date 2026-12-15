@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 
 from app.domain.dates import YearMonth, compute_cycle_window, determine_default_first_cycle
-from app.domain.enums import InvoiceStatus
+from app.domain.enums import CreditAdjustmentKind, InvoiceStatus
 from app.domain.finance.models import (
     Account,
     CreditAdjustment,
@@ -18,7 +18,12 @@ from app.domain.finance.models import (
     InvoiceAllocation,
     InvoicePayment,
 )
-from app.domain.money import calculate_percentage, split_installments, validate_installment_amounts
+from app.domain.money import (
+    calculate_percentage,
+    distribute_proportional_cents,
+    split_installments,
+    validate_installment_amounts,
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,8 @@ class CreditInstallmentStatus:
     allocated_paid_cents: int
     historical_paid_cents: int
     remaining_cents: int
+    refund_cents: int = 0
+    anticipation_discount_cents: int = 0
 
     @property
     def total_paid_cents(self) -> int:
@@ -75,6 +82,8 @@ class InvoiceSummary:
     items: list[CreditInstallmentStatus]
     payments: list[InvoicePayment]
     adjustments: list[CreditAdjustment]
+    refund_cents: int = 0
+    anticipation_discount_cents: int = 0
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,29 @@ class CreditPurchaseSummary:
     next_due_installment: CreditInstallmentStatus | None
     has_cash_payments: bool
     installments: list[CreditInstallmentStatus]
+    refund_cents: int = 0
+    anticipation_discount_cents: int = 0
+
+
+@dataclass(frozen=True)
+class CreditAnticipationItemPlan:
+    installment_id: str
+    sequence: int
+    from_invoice_id: str
+    from_cycle: YearMonth
+    nominal_amount_cents: int
+    discount_allocated_cents: int
+    net_amount_cents: int
+
+
+@dataclass(frozen=True)
+class CreditAnticipationPlan:
+    purchase_id: str
+    target_cycle: YearMonth
+    nominal_total_cents: int
+    discount_cents: int
+    net_total_cents: int
+    items: list[CreditAnticipationItemPlan]
 
 
 @dataclass(frozen=True)
@@ -157,6 +189,107 @@ class CreditCardEngine:
         return result
 
     @staticmethod
+    def _allocate_adjustments_to_invoice_installments(
+        invoice_installments: list[CreditInstallment],
+        invoice_adjustments: list[CreditAdjustment],
+    ) -> dict[str, tuple[int, int]]:
+        """
+        Deterministically resolves (refund_cents, anticipation_discount_cents) per installment.
+        Pass 1: Adjustments targeting a specific installment_id apply directly to that installment.
+        Pass 2: Purchase-level adjustments (installment_id is None) apply sequentially across
+        remaining capacity of that purchase's installments in this invoice.
+        """
+        targeted_refund: dict[str, int] = defaultdict(int)
+        targeted_discount: dict[str, int] = defaultdict(int)
+        pool_refund: dict[str, int] = defaultdict(int)
+        pool_discount: dict[str, int] = defaultdict(int)
+
+        for adj in invoice_adjustments:
+            is_discount = adj.kind == CreditAdjustmentKind.ANTICIPATION_DISCOUNT
+            if adj.installment_id is not None:
+                if is_discount:
+                    targeted_discount[adj.installment_id] += adj.amount_cents
+                else:
+                    targeted_refund[adj.installment_id] += adj.amount_cents
+            else:
+                if is_discount:
+                    pool_discount[adj.purchase_id] += adj.amount_cents
+                else:
+                    pool_refund[adj.purchase_id] += adj.amount_cents
+
+        resolved: dict[str, tuple[int, int]] = {}
+        for inst in invoice_installments:
+            cap = inst.amount_cents
+            # Pass 1: targeted adjustments (discount first, then refund)
+            t_disc = min(targeted_discount.get(inst.id, 0), cap)
+            cap -= t_disc
+            t_ref = min(targeted_refund.get(inst.id, 0), cap)
+            cap -= t_ref
+
+            # Pass 2: purchase-level adjustments (legacy refunds / unlinked adjustments)
+            p_disc_rem = pool_discount.get(inst.purchase_id, 0)
+            p_disc = min(p_disc_rem, cap)
+            pool_discount[inst.purchase_id] = p_disc_rem - p_disc
+            cap -= p_disc
+
+            p_ref_rem = pool_refund.get(inst.purchase_id, 0)
+            p_ref = min(p_ref_rem, cap)
+            pool_refund[inst.purchase_id] = p_ref_rem - p_ref
+            cap -= p_ref
+
+            resolved[inst.id] = (t_ref + p_ref, t_disc + p_disc)
+        return resolved
+
+    @staticmethod
+    def plan_installment_anticipation(
+        purchase_summary: CreditPurchaseSummary,
+        installment_ids: list[str],
+        target_cycle: YearMonth,
+        discount_cents: int,
+    ) -> CreditAnticipationPlan:
+        if not installment_ids:
+            raise ValueError("Selecione ao menos uma parcela para antecipar.")
+        if len(installment_ids) != len(set(installment_ids)):
+            raise ValueError("A seleção contém parcelas duplicadas.")
+        by_id = {it.installment.id: it for it in purchase_summary.installments}
+        selected: list[CreditInstallmentStatus] = []
+        for iid in installment_ids:
+            item = by_id.get(iid)
+            if item is None:
+                raise ValueError("Parcela não encontrada ou não pertence à compra informada.")
+            selected.append(item)
+        selected.sort(key=lambda it: (it.installment.sequence, it.installment.id))
+        nominal_total = sum(it.installment.amount_cents for it in selected)
+        if discount_cents < 0 or discount_cents > nominal_total:
+            raise ValueError("O desconto deve estar entre R$ 0,00 e o valor nominal total antecipado.")
+        disc_map = distribute_proportional_cents(
+            discount_cents,
+            [(it.installment.id, it.installment.sequence, it.installment.amount_cents) for it in selected],
+        )
+        plan_items: list[CreditAnticipationItemPlan] = []
+        for it in selected:
+            disc = disc_map[it.installment.id]
+            plan_items.append(
+                CreditAnticipationItemPlan(
+                    installment_id=it.installment.id,
+                    sequence=it.installment.sequence,
+                    from_invoice_id=it.invoice.id,
+                    from_cycle=it.invoice.cycle,
+                    nominal_amount_cents=it.installment.amount_cents,
+                    discount_allocated_cents=disc,
+                    net_amount_cents=it.installment.amount_cents - disc,
+                )
+            )
+        return CreditAnticipationPlan(
+            purchase_id=purchase_summary.purchase.id,
+            target_cycle=target_cycle,
+            nominal_total_cents=nominal_total,
+            discount_cents=discount_cents,
+            net_total_cents=nominal_total - discount_cents,
+            items=plan_items,
+        )
+
+    @staticmethod
     def compute_deterministic_allocations(
         invoice_id: str,
         payments: list[InvoicePayment],
@@ -174,16 +307,15 @@ class CreditCardEngine:
                 i.id,
             ),
         )
-        adjustments_by_purchase: dict[str, int] = defaultdict(int)
-        for adj in adjustments:
-            if adj.invoice_id == invoice_id:
-                adjustments_by_purchase[adj.purchase_id] += adj.amount_cents
+        invoice_adjustments = [adj for adj in adjustments if adj.invoice_id == invoice_id]
+        adj_by_inst = CreditCardEngine._allocate_adjustments_to_invoice_installments(
+            invoice_installments, invoice_adjustments
+        )
 
         remaining_by_installment: dict[str, int] = {}
         for inst in invoice_installments:
-            purchase_adj_rem = adjustments_by_purchase.get(inst.purchase_id, 0)
-            applied_adj = min(purchase_adj_rem, inst.amount_cents)
-            adjustments_by_purchase[inst.purchase_id] = purchase_adj_rem - applied_adj
+            ref_cents, disc_cents = adj_by_inst.get(inst.id, (0, 0))
+            applied_adj = ref_cents + disc_cents
             net_after_adj = max(0, inst.amount_cents - applied_adj)
             allocatable = max(0, net_after_adj - inst.historical_paid_cents)
             remaining_by_installment[inst.id] = allocatable
@@ -270,18 +402,17 @@ class CreditCardEngine:
                 ),
             )
             invoice_adjustments = list(adjustments_by_invoice.get(invoice.id, []))
-            adj_pool_by_purchase: dict[str, int] = defaultdict(int)
-            for adj in invoice_adjustments:
-                adj_pool_by_purchase[adj.purchase_id] += adj.amount_cents
+            adj_by_inst = CreditCardEngine._allocate_adjustments_to_invoice_installments(
+                raw_installments, invoice_adjustments
+            )
 
             items: list[CreditInstallmentStatus] = []
             for inst in raw_installments:
                 purchase = purchases_by_id.get(inst.purchase_id)
                 if purchase is None:
                     continue
-                adj_pool = adj_pool_by_purchase.get(inst.purchase_id, 0)
-                applied_adj = min(adj_pool, inst.amount_cents)
-                adj_pool_by_purchase[inst.purchase_id] = adj_pool - applied_adj
+                ref_cents, disc_cents = adj_by_inst.get(inst.id, (0, 0))
+                applied_adj = ref_cents + disc_cents
                 net_amount = max(0, inst.amount_cents - applied_adj)
                 effective_historical = min(inst.historical_paid_cents, net_amount)
                 raw_allocated = allocations_by_installment.get(inst.id, 0)
@@ -297,6 +428,8 @@ class CreditCardEngine:
                         allocated_paid_cents=effective_allocated,
                         historical_paid_cents=effective_historical,
                         remaining_cents=remaining,
+                        refund_cents=ref_cents,
+                        anticipation_discount_cents=disc_cents,
                     )
                 )
 
@@ -307,7 +440,9 @@ class CreditCardEngine:
             )
 
             gross_cents = sum(it.installment.amount_cents for it in items)
-            adjustment_cents = sum(it.adjusted_cents for it in items)
+            refund_cents = sum(it.refund_cents for it in items)
+            anticipation_discount_cents = sum(it.anticipation_discount_cents for it in items)
+            adjustment_cents = refund_cents + anticipation_discount_cents
             net_total_cents = max(0, gross_cents - adjustment_cents)
             historical_paid_cents = sum(it.historical_paid_cents for it in items)
             cash_paid_cents = sum(p.amount_cents for p in payments)
@@ -340,6 +475,8 @@ class CreditCardEngine:
                     items=items,
                     payments=payments,
                     adjustments=invoice_adjustments,
+                    refund_cents=refund_cents,
+                    anticipation_discount_cents=anticipation_discount_cents,
                 )
             )
 
@@ -363,13 +500,19 @@ class CreditCardEngine:
             if card is None:
                 continue
             items = sorted(items_by_purchase.get(purchase.id, []), key=lambda it: it.installment.sequence)
-            adjustment_cents = sum(it.adjusted_cents for it in items)
+            refund_cents = sum(it.refund_cents for it in items)
+            anticipation_discount_cents = sum(it.anticipation_discount_cents for it in items)
+            adjustment_cents = refund_cents + anticipation_discount_cents
             net_total_cents = max(0, purchase.total_cents - adjustment_cents)
             paid_cents = min(sum(it.total_paid_cents for it in items), net_total_cents)
             remaining_cents = sum(it.remaining_cents for it in items)
             paid_count = sum(1 for it in items if it.is_paid)
             total_count = purchase.installment_count
-            next_due = next((it for it in items if not it.is_paid), None)
+            unpaid_by_due = sorted(
+                (it for it in items if not it.is_paid),
+                key=lambda it: (it.invoice.due_date, it.installment.sequence),
+            )
+            next_due = unpaid_by_due[0] if unpaid_by_due else None
             has_cash_payments = any(it.allocated_paid_cents > 0 for it in items)
             result.append(
                 CreditPurchaseSummary(
@@ -387,6 +530,8 @@ class CreditCardEngine:
                     next_due_installment=next_due,
                     has_cash_payments=has_cash_payments,
                     installments=items,
+                    refund_cents=refund_cents,
+                    anticipation_discount_cents=anticipation_discount_cents,
                 )
             )
         return sorted(result, key=lambda s: (s.purchase.date, s.purchase.created_at), reverse=True)

@@ -57,7 +57,9 @@
 | `creditCard.setArchived` | `credit_card(id)` | `id`, `archived` | `credit_card` (upsert) |
 | `creditPurchase.create` | `credit_card(cardId)`, `category(categoryId)` | `id`, `cardId`, `categoryId`, `description`, `detail?`, `promoteDetailToCategory`, `promotedCategoryId?`, `totalCents`, `date`, `time?`, `installmentCount`, `firstCycle`, `historicalPaidCount`, `note?`, `installmentIds: [uuid...]`, `invoiceCandidates: [{cycle, id}]`, `installmentAmountsCents?: [positiveCentsStr...]` | `category?`, `credit_purchase`, `invoice[]`, `credit_installment[]` |
 | `creditPurchase.update` | `credit_purchase(id)`, `credit_card(cardId)`, `category(categoryId)`, `credit_installment(id)?...` | mesmos campos (`installmentAmountsCents?`, `confirmHistoricalPaidAdjustment?`, `confirmClosedInvoiceAdjustment?`; novos `installmentIds` e `invoiceCandidates` quando estrutural; omitir `installmentAmountsCents` em edição apenas de metadados preserva parcelas) | `category?`, `credit_purchase`, `credit_installment[]` (upserts in-place em alteração apenas de valores; tombstones + novos apenas se estrutural), `invoice[]` |
-| `creditPurchase.delete` | `credit_purchase(id)` | `id` | `recurring_occurrence[]` (revertidas p/ `PLANNED`), `credit_adjustment[]` (tombstones), `credit_installment[]` (tombstones), `credit_purchase` (tombstone) |
+| `creditPurchase.delete` | `credit_purchase(id)` | `id` | `recurring_occurrence[]` (revertidas p/ `PLANNED`), `credit_adjustment[]` (tombstones), `credit_installment_anticipation_item[]` + `credit_installment_anticipation[]` (somente `REVERSED`), `credit_installment[]` (tombstones), `credit_purchase` (tombstone) |
+| `creditPurchase.anticipateInstallments` | `credit_purchase(purchaseId)` (+ recomendadas `credit_card`, `credit_installment[]`, `invoice?`) | `id`, `purchaseId`, `installmentIds: [uuid...]`, `targetCycle` (`YYYY-MM`), `date`, `targetInvoiceCandidateId?`, `discountCents?` (padrão `"0"`), `note?`, `confirmClosedInvoiceAdjustment?`, `items?: [{installmentId, id?, adjustmentId?}]` | `invoice?` (se criada), `credit_installment_anticipation` (`ACTIVE`), `credit_installment[]` (in-place com novo `invoiceId`), `credit_installment_anticipation_item[]`, `credit_adjustment[]` (`kind=ANTICIPATION_DISCOUNT`, somente quando `discountAllocatedCents > 0`) |
+| `creditPurchase.reverseAnticipation` | `credit_installment_anticipation(anticipationId)` (+ recomendadas `credit_purchase`, `credit_installment[]`) | `anticipationId`, `purchaseId?`, `reason?`, `confirmClosedInvoiceAdjustment?` | `credit_adjustment[]` (tombstones dos descontos desta antecipação), `credit_installment[]` (restaurados p/ `fromInvoiceId`), `credit_installment_anticipation` (`status=REVERSED`, histórico preservado) |
 | `invoice.pay` | `invoice(invoiceId)`, `account(accountId)` | `paymentId`, `cashTransactionId`, `invoiceId`, `accountId`, `amountCents`, `date`, `time?`, `note?` | `transaction` (`INVOICE_PAYMENT`), `invoice_payment`, `invoice_allocation[]` (tombstones antigas + novas canônicas) |
 | `invoicePayment.delete` | `invoice_payment(paymentId)`, `invoice(invoiceId)` | `paymentId` | `invoice_allocation[]` (tombstones + recomputadas), `invoice_payment` (tombstone), `transaction` (tombstone) |
 | `creditAdjustment.create` | `credit_purchase(purchaseId)`, `invoice(invoiceId)` | `id`, `purchaseId`, `invoiceId`, `amountCents`, `date`, `reason` | `credit_adjustment` (upsert), `invoice_allocation[]` (recomputadas) |
@@ -66,7 +68,9 @@
 | `loanInstallment.pay` | `loan_installment(installmentId)`, `account(accountId)` | `paymentId`, `cashTransactionId`, `installmentId`, `accountId`, `amountCents`, `date`, `time?`, `note?` | `transaction` (`LOAN_PAYMENT`), `loan_payment` |
 | `loanPayment.delete` | `loan_payment(paymentId)` | `paymentId` | `loan_payment` (tombstone), `transaction` (tombstone) |
 | `loan.settleEarly` | `loan(loanId)`, `account(accountId)`, `loan_installment(id)...` | `loanId`, `accountId`, `actualPayCents`, `date`, `time?`, `reason`, `payments: [{installmentId, paymentId, cashTransactionId}]`, `adjustments: [{installmentId, adjustmentId}]` | `transaction[]`, `loan_payment[]`, `loan_adjustment[]` |
-| `loan.delete` | `loan(loanId)` | `loanId` | `loan_adjustment[]`, `loan_installment[]`, `loan`, `transaction?` (todos tombstones) |
+| `loan.anticipateInstallments` | `loan(loanId)`, `account(accountId)` (+ recomendadas `loan_installment[]`) | `id`, `loanId`, `accountId`, `installmentIds: [uuid...]`, `actualPayCents`, `date`, `time?`, `note?`, `items?: [{installmentId, id?, paymentId?, cashTransactionId?, adjustmentId?}]` | `loan_installment_anticipation` (`ACTIVE`), `transaction[]` (`LOAN_PAYMENT`), `loan_payment[]` (`anticipationId`), `loan_adjustment[]` (`anticipationId`), `loan_installment_anticipation_item[]` |
+| `loan.reverseAnticipation` | `loan_installment_anticipation(anticipationId)` (+ recomendada `loan`) | `anticipationId`, `loanId?`, `reason?` | `loan_payment[]` (tombstones), `transaction[]` (tombstones), `loan_adjustment[]` (tombstones), `loan_installment_anticipation` (`status=REVERSED`, histórico preservado) |
+| `loan.delete` | `loan(loanId)` | `loanId` | `loan_adjustment[]`, `loan_installment_anticipation_item[]` + `loan_installment_anticipation[]` (somente `REVERSED`), `loan_installment[]`, `loan`, `transaction?` (todos tombstones) |
 | `recurringRule.create` | `category(categoryId)`, `account(accountId)?` ou `credit_card(cardId)?` | `id`, `type`, `paymentMethod`, `description`, `expectedAmountCents`, `categoryId`, `detail?`, `accountId?`, `cardId?`, `frequency`, `intervalValue`, `startDate`, `endDate?`, `active`, `note?`, `scheduleMode?`, `businessDayAdjustment?`, `businessDayIndex?`, `holidayCalendar?`, `autoGenerateOccurrences?`, `horizonMonths?`, `occurrences?` | `recurring_rule`, `recurring_occurrence[]` (auto-geradas em horizonte móvel de 12 meses quando `autoGenerateOccurrences=true` ou via Web) |
 | `recurringRule.update` | `recurring_rule(id)`, `category(categoryId)` | mesmos campos de create + `regenerateFromDate?`, `applyToAllPending?` | `recurring_rule`, `recurring_occurrence[]` (atualiza `PLANNED` em vigor, emite tombstones para `PLANNED` obsoletas, gera novas `PLANNED`; preserva `REALIZED`/`SKIPPED`/`CANCELLED`) |
 | `recurringRule.setActive` | `recurring_rule(id)` | `id`, `active`, `autoGenerateOccurrences?`, `horizonMonths?` | `recurring_rule`, `recurring_occurrence[]` (pausa preserva ocorrências sem ignorar; retomada renova horizonte) |
@@ -354,3 +358,68 @@ Quando `op1` espera `revision: "3"` em `recurring_occurrence`, mas o servidor j�
 | `INSTALLMENT_BELOW_ADJUSTMENTS` | `rejected` / `422` | Novo valor da parcela é inferior aos estornos (`credit_adjustment`) vinculados na fatura. |
 | `PURCHASE_HAS_ADJUSTMENTS` | `rejected` / `422` | Alteração estrutural incompatível com estornos existentes. |
 | `PURCHASE_HAS_PAYMENTS` | `rejected` / `422` | Parcela ou fatura afetada possui pagamento registrado (`invoice_allocation` / `invoice_payment`). |
+
+---
+
+### 3.4 Antecipação de parcelas de cartão de crédito e empréstimos (`creditPurchase.anticipateInstallments`, `creditPurchase.reverseAnticipation`, `loan.anticipateInstallments`, `loan.reverseAnticipation`)
+
+**Capacidades anunciadas (`capabilities`):**
+- `"credit_purchase.installment_anticipation.v1"`
+- `"loan.partial_anticipation.v1"`
+
+#### Regra determinística de distribuição monetária (`distribute_proportional_cents`)
+
+Usada tanto para distribuir `discountCents` nas parcelas antecipadas de cartão quanto para distribuir `discountCents = nominalTotalCents - actualPayCents` nas parcelas antecipadas de empréstimo:
+
+1. Ordenar as parcelas selecionadas por `(sequence ASC, installmentId ASC)`.
+2. Somar os pesos `totalWeight = sum(weight_i)` (`amountCents` no cartão; `remainingCents` no empréstimo).
+3. Para cada parcela `i`, calcular em aritmética inteira de precisão arbitrária (`int` em Python, `BigInt` em TypeScript, `BigInteger` em Kotlin para evitar overflow de `Long` em `totalDiscount * weight_i`):
+   - `base_i = (totalDiscount * weight_i) // totalWeight`
+   - `rem_i = (totalDiscount * weight_i) % totalWeight`
+4. Calcular `leftover = totalDiscount - sum(base_i)`.
+5. Ordenar por `(-rem_i, -sequence_i, installmentId_i ASC)` (maior resto primeiro; desempate determinístico pela **maior numeração de parcela** primeiro, depois `installmentId` crescente) e somar `+1` centavo às primeiras `leftover` parcelas com `base_i < weight_i`.
+6. No empréstimo, o pagamento efetivo da parcela `i` é `paid_i = remaining_i - discount_i`. Somente parcelas com `paid_i > 0` geram `LoanPayment` + `Transaction`; somente parcelas com `discount_i > 0` geram `LoanAdjustment` (ou `CreditAdjustment` no cartão).
+7. **Invariantes garantidas:** `sum(discount_i) == totalDiscount`, `sum(paid_i) == actualPayCents`, zero ponto flutuante, zero perda ou criação de centavos.
+
+#### Estratégia de reversão e tombstones
+
+- Reversões **nunca** excluem destrutivamente o registro de antecipação (`credit_installment_anticipation` ou `loan_installment_anticipation`) nem seus itens (`*_item`); o cabeçalho é atualizado para `status = "REVERSED"`, `reversedAt = <UTC>`, `reversalReason = <motivo?>`.
+- No cartão (`creditPurchase.reverseAnticipation`): emite tombstones apenas para os `credit_adjustment` gerados por aquela antecipação (`anticipationId == id`) e upserts das `credit_installment` restauradas para `fromInvoiceId`.
+- No empréstimo (`loan.reverseAnticipation`): emite tombstones apenas para os `loan_payment`, `transaction` e `loan_adjustment` gerados por aquela antecipação (`anticipationId == id`).
+
+#### Compatibilidade com clientes Android legados
+
+- Mantém `protocolVersion = 1`, `schemaVersion = 1`, `commandVersion = 1` e `GET /api/v1/health` inalterado.
+- Clientes que ainda não implementam as novas capacidades:
+  - Recebem os efeitos financeiros em `credit_installment` (novo `invoiceId`), `credit_adjustment`, `loan_payment`, `transaction` e `loan_adjustment`, preservando consistência de faturas, limite e saldo devedor.
+  - São protegidos contra sobrescrita silenciosa: `creditPurchase.update` estrutural ou de valor em parcela antecipada, `creditPurchase.delete`, `loanPayment.delete` individual de pagamento agrupado e `loanInstallment.update` em parcela antecipada retornam conflito explícito (`PURCHASE_HAS_ACTIVE_ANTICIPATION`, `INSTALLMENT_ANTICIPATED_LOCKED`, `PAYMENT_BELONGS_TO_ANTICIPATION`, `INSTALLMENT_BELONGS_TO_ANTICIPATION`) com `currentStates`.
+
+#### Códigos de Erro Normativos (Antecipação Cartão e Empréstimo)
+
+| Código | Status Sync / HTTP Web | Motivo |
+|---|---|---|
+| `EMPTY_INSTALLMENT_SELECTION` | `rejected` / `422` | `installmentIds` vazio ou ausente. |
+| `DUPLICATE_INSTALLMENT_SELECTION` | `rejected` / `422` | `installmentIds` contém UUID repetido. |
+| `INSTALLMENT_ALREADY_PAID` | `rejected` / `422` | Parcela selecionada já está quitada. |
+| `INSTALLMENT_PARTIALLY_PAID` | `rejected` / `422` | Parcela de cartão parcialmente paga não pode ser antecipada. |
+| `INSTALLMENT_HAS_ADJUSTMENTS` | `rejected` / `422` | Parcela de cartão já possui estorno/ajuste vinculado. |
+| `INSTALLMENT_ALREADY_ANTICIPATED` | `conflict` / `409` | Parcela de cartão já está em uma antecipação ativa. |
+| `SOURCE_INVOICE_HAS_PAYMENTS` | `rejected` / `422` | Fatura de origem possui pagamento registrado. |
+| `INVALID_TARGET_CYCLE` | `rejected` / `422` | `targetCycle` é igual ou posterior à fatura de origem de alguma parcela selecionada. |
+| `TARGET_INVOICE_BEFORE_PURCHASE` | `rejected` / `422` | Fatura de destino fechou antes da data da compra. |
+| `TARGET_INVOICE_ALREADY_PAID` | `rejected` / `422` | Fatura de destino já está integralmente quitada. |
+| `TARGET_INVOICE_HAS_PAYMENTS` | `rejected` / `422` | Fatura de destino possui pagamentos registrados que seriam comprometidos. |
+| `CONFIRMATION_REQUIRED_CLOSED_INVOICE` | `rejected` / `422` | Operação envolve fatura fechada sem `confirmClosedInvoiceAdjustment: true`. |
+| `INVALID_DISCOUNT` | `rejected` / `422` | Desconto negativo ou maior que o valor nominal antecipado (ou `actualPayCents > nominalTotalCents`). |
+| `INSTALLMENT_PURCHASE_MISMATCH` / `INSTALLMENT_LOAN_MISMATCH` | `rejected` / `422` | Parcela não pertence à compra ou empréstimo informado. |
+| `ANTICIPATION_NOT_FOUND` | `rejected` / `422` | Antecipação não encontrada. |
+| `ANTICIPATION_ALREADY_REVERSED` | `conflict` / `409` | Antecipação já foi revertida anteriormente. |
+| `ANTICIPATION_REVERSAL_BLOCKED_TARGET_INVOICE_PAID` | `conflict` / `409` | Fatura de destino já possui pagamentos registrados. |
+| `ANTICIPATION_REVERSAL_BLOCKED_ORIGIN_INVOICE_PAID` | `conflict` / `409` | Fatura de origem já possui pagamento ou foi quitada. |
+| `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS` | `conflict` / `409` | Estornos/ajustes posteriores incompatíveis na fatura de destino. |
+| `ANTICIPATION_REVERSAL_BLOCKED_ACCOUNT_ARCHIVED` | `conflict` / `409` | Conta pagadora do empréstimo está arquivada. |
+| `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY` | `conflict` / `409` | Parcela de empréstimo recebeu pagamento/ajuste posterior à antecipação. |
+| `PURCHASE_HAS_ACTIVE_ANTICIPATION` | `conflict` / `409` | Compra possui antecipação ativa (bloqueia alteração estrutural ou exclusão). |
+| `INSTALLMENT_ANTICIPATED_LOCKED` | `conflict` / `409` | Parcela vinculada a antecipação ativa não pode ter valor editado diretamente. |
+| `PAYMENT_BELONGS_TO_ANTICIPATION` | `conflict` / `409` | Pagamento de empréstimo pertence a uma antecipação agrupada; reverta via `loan.reverseAnticipation`. |
+| `INSTALLMENT_BELONGS_TO_ANTICIPATION` | `conflict` / `409` | Parcela de empréstimo vinculada a antecipação ativa não pode ser editada individualmente. |

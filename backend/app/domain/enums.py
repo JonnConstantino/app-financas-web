@@ -43,6 +43,16 @@ class InvoiceStatus(StrEnum):
     OVERDUE = "OVERDUE"
 
 
+class CreditAdjustmentKind(StrEnum):
+    REFUND = "REFUND"
+    ANTICIPATION_DISCOUNT = "ANTICIPATION_DISCOUNT"
+
+
+class AnticipationStatus(StrEnum):
+    ACTIVE = "ACTIVE"
+    REVERSED = "REVERSED"
+
+
 class RecurringFrequency(StrEnum):
     WEEKLY = "WEEKLY"
     MONTHLY = "MONTHLY"

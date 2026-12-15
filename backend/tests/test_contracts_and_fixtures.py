@@ -9,6 +9,7 @@ from app.domain.dates import YearMonth, clamp_day_of_month, compute_cycle_window
 from app.domain.enums import PeriodPreset
 from app.domain.money import (
     MAX_CENTS,
+    distribute_proportional_cents,
     is_custom_installment_distribution,
     parse_cents_string,
     redistribute_installments,
@@ -127,3 +128,44 @@ def test_installment_customization_fixtures_and_catalog_contract() -> None:
         fixed = {int(k): parse_cents_string(v, require_positive=True) for k, v in rcase["fixedByIndex"].items()}
         got = redistribute_installments(total, count, fixed)
         assert [str(v) for v in got] == rcase["expected"]
+
+
+def test_installment_anticipation_fixtures_and_catalog_contract() -> None:
+    catalog = json.loads((REPO_ROOT / "contracts" / "command-catalog-v1.json").read_text(encoding="utf-8"))
+    assert "credit_purchase.installment_anticipation.v1" in catalog["capabilities"]
+    assert "loan.partial_anticipation.v1" in catalog["capabilities"]
+
+    by_cmd = {entry["command"]: entry for entry in catalog["commands"]}
+    for cmd_name in (
+        "creditPurchase.anticipateInstallments",
+        "creditPurchase.reverseAnticipation",
+        "loan.anticipateInstallments",
+        "loan.reverseAnticipation",
+    ):
+        assert cmd_name in by_cmd
+
+    spec = yaml.safe_load((REPO_ROOT / "contracts" / "openapi-v1.yaml").read_text(encoding="utf-8"))
+    entity_enum = set(spec["components"]["schemas"]["EntityType"]["enum"])
+    assert {
+        "credit_installment_anticipation",
+        "credit_installment_anticipation_item",
+        "loan_installment_anticipation",
+        "loan_installment_anticipation_item",
+    }.issubset(entity_enum)
+    assert "/credit-purchases/{purchaseId}/anticipations" in spec["paths"]
+    assert "/credit-purchases/{purchaseId}/anticipations/{anticipationId}/reverse" in spec["paths"]
+    assert "/loans/{loanId}/anticipations" in spec["paths"]
+    assert "/loans/{loanId}/anticipations/{anticipationId}/reverse" in spec["paths"]
+
+    fixture = json.loads(
+        (REPO_ROOT / "contracts" / "fixtures" / "installment_anticipation_v1.json").read_text(encoding="utf-8")
+    )
+    for case in fixture["proportionalDistributionCases"]:
+        total_dist = parse_cents_string(case["totalToDistributeCents"])
+        weighted = [
+            (item["id"], int(item["sequence"]), parse_cents_string(item["weightCents"], require_positive=True))
+            for item in case["items"]
+        ]
+        got = distribute_proportional_cents(total_dist, weighted)
+        assert {k: str(v) for k, v in got.items()} == case["expectedById"]
+        assert sum(got.values()) == total_dist

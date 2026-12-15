@@ -6,7 +6,7 @@ from datetime import date
 from enum import StrEnum
 
 from app.domain.finance.models import FinanceSnapshot, Loan, LoanAdjustment, LoanInstallment, LoanPayment
-from app.domain.money import calculate_percentage
+from app.domain.money import calculate_percentage, distribute_proportional_cents
 
 
 class LoanInstallmentState(StrEnum):
@@ -55,6 +55,29 @@ class EarlySettlementPlan:
     total_remaining_before_cents: int
     actual_pay_cents: int
     total_discount_cents: int
+    per_installment_payment: dict[str, int]
+    per_installment_discount: dict[str, int]
+
+
+@dataclass(frozen=True)
+class LoanPartialAnticipationItemPlan:
+    installment_id: str
+    sequence: int
+    due_date: date
+    nominal_remaining_cents: int
+    paid_cents: int
+    discount_cents: int
+
+
+@dataclass(frozen=True)
+class LoanPartialAnticipationPlan:
+    loan_id: str
+    nominal_total_cents: int
+    actual_pay_cents: int
+    total_discount_cents: int
+    remaining_debt_before_cents: int
+    remaining_debt_after_cents: int
+    items: list[LoanPartialAnticipationItemPlan]
     per_installment_payment: dict[str, int]
     per_installment_discount: dict[str, int]
 
@@ -193,4 +216,82 @@ class LoanEngine:
             total_discount_cents=total_discount,
             per_installment_payment=pay_map,
             per_installment_discount=discount_map,
+        )
+
+    @staticmethod
+    def plan_partial_anticipation(
+        summary: LoanSummary,
+        installment_ids: list[str],
+        actual_pay_cents: int,
+    ) -> LoanPartialAnticipationPlan:
+        """
+        Deterministically plans a partial loan installment anticipation using proportional
+        integer cent distribution (Hamilton largest-remainder). Never invokes full settlement logic.
+        """
+        if not installment_ids:
+            raise ValueError("Selecione ao menos uma parcela em aberto para antecipar.")
+        if len(installment_ids) != len(set(installment_ids)):
+            raise ValueError("A seleção contém parcelas duplicadas.")
+
+        by_id = {i.installment.id: i for i in summary.installments}
+        selected: list[LoanInstallmentSummary] = []
+        for iid in installment_ids:
+            inst = by_id.get(iid)
+            if inst is None:
+                raise ValueError("Parcela não encontrada ou não pertence a este empréstimo.")
+            if inst.remaining_cents <= 0:
+                raise ValueError(f"A parcela {inst.installment.sequence}/{summary.total_installment_count} já está quitada.")
+            selected.append(inst)
+
+        selected.sort(key=lambda i: (i.installment.sequence, i.installment.id))
+        nominal_total = sum(i.remaining_cents for i in selected)
+        if actual_pay_cents <= 0:
+            raise ValueError("O valor efetivamente pago deve ser positivo.")
+        if actual_pay_cents > nominal_total:
+            raise ValueError(
+                "O valor efetivamente pago não pode exceder a soma do saldo pendente das parcelas selecionadas."
+            )
+
+        total_discount = nominal_total - actual_pay_cents
+        disc_map = distribute_proportional_cents(
+            total_discount,
+            [(i.installment.id, i.installment.sequence, i.remaining_cents) for i in selected],
+        )
+
+        items: list[LoanPartialAnticipationItemPlan] = []
+        pay_map: dict[str, int] = {}
+        discount_out: dict[str, int] = {}
+        for inst in selected:
+            iid = inst.installment.id
+            disc = disc_map[iid]
+            pay = inst.remaining_cents - disc
+            assert pay >= 0 and disc >= 0 and pay + disc == inst.remaining_cents
+            if pay > 0:
+                pay_map[iid] = pay
+            if disc > 0:
+                discount_out[iid] = disc
+            items.append(
+                LoanPartialAnticipationItemPlan(
+                    installment_id=iid,
+                    sequence=inst.installment.sequence,
+                    due_date=inst.installment.due_date,
+                    nominal_remaining_cents=inst.remaining_cents,
+                    paid_cents=pay,
+                    discount_cents=disc,
+                )
+            )
+
+        assert sum(pay_map.values()) == actual_pay_cents
+        assert sum(discount_out.values()) == total_discount
+
+        return LoanPartialAnticipationPlan(
+            loan_id=summary.loan.id,
+            nominal_total_cents=nominal_total,
+            actual_pay_cents=actual_pay_cents,
+            total_discount_cents=total_discount,
+            remaining_debt_before_cents=summary.remaining_cents,
+            remaining_debt_after_cents=max(0, summary.remaining_cents - nominal_total),
+            items=items,
+            per_installment_payment=pay_map,
+            per_installment_discount=discount_out,
         )

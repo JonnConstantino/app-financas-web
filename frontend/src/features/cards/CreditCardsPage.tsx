@@ -1,6 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, CreditCard, DollarSign, Edit2, Plus, RotateCcw, ShoppingBag, Trash2 } from "lucide-react";
+import { Archive, CreditCard, DollarSign, Edit2, FastForward, History, Plus, RotateCcw, ShoppingBag, Trash2 } from "lucide-react";
 
 import {
   financeApi,
@@ -43,6 +43,7 @@ import {
   InstallmentCustomizationPanel,
   buildInstallmentRowsMeta,
 } from "./InstallmentCustomizationPanel";
+import { CreditAnticipationModal } from "./CreditAnticipationModal";
 
 const STATUS_BADGE: Record<InvoiceSummaryItem["status"], { label: string; tone: "neutral" | "success" | "danger" | "warning" | "info" }> = {
   OPEN: { label: "Aberta", tone: "info" },
@@ -101,6 +102,12 @@ export function CreditCardsPage() {
   const [refundAmount, setRefundAmount] = useState("");
   const [refundDate, setRefundDate] = useState(todayIsoLocal());
   const [refundReason, setRefundReason] = useState("");
+
+  // Anticipation modal (anticipate + history/reversal)
+  const [anticipationModal, setAnticipationModal] = useState<{
+    purchaseId: string;
+    tab: "anticipate" | "history";
+  } | null>(null);
 
   const accountsQuery = useQuery({ queryKey: ["accounts"], queryFn: () => financeApi.listAccounts(true) });
   const catsQuery = useQuery({ queryKey: ["categories"], queryFn: financeApi.listCategories });
@@ -257,8 +264,29 @@ export function CreditCardsPage() {
   const purchaseHasLockedInvoices = Boolean(
     editingPurchase &&
       (editingPurchase.hasCashPayments ||
+        editingPurchase.hasActiveAnticipations ||
         editingPurchase.installments.some((inst) => inst.invoiceHasCashPayments)),
   );
+
+  const canPurchaseAnticipate = (p: CreditPurchaseItem): boolean => {
+    if (p.installmentCount <= 1) return false;
+    const eligible = p.installments.filter(
+      (it) =>
+        it.canAnticipate !== false &&
+        !it.isAnticipated &&
+        parseCentsBigInt(it.remainingCents) > 0n &&
+        parseCentsBigInt(it.historicalPaidCents) === 0n &&
+        parseCentsBigInt(it.allocatedPaidCents) === 0n &&
+        parseCentsBigInt(it.adjustedCents) === 0n &&
+        !it.invoiceHasCashPayments,
+    );
+    if (eligible.length === 0) return false;
+    const maxEligibleCycle = eligible.reduce(
+      (max, it) => (it.invoiceCycle > max ? it.invoiceCycle : max),
+      eligible[0]!.invoiceCycle,
+    );
+    return maxEligibleCycle > p.firstCycle;
+  };
 
   const isStructuralEdit = Boolean(
     editingPurchase &&
@@ -875,15 +903,36 @@ export function CreditCardsPage() {
                           {inv.items.map((it) => (
                             <tr key={it.installmentId}>
                               <td className="py-2 font-medium text-slate-900 dark:text-slate-100">
-                                {it.description}{" "}
-                                <span className="text-slate-400">
-                                  ({catMap.get(it.categoryId)?.name ?? "Cat."})
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span>{it.description}</span>
+                                  <span className="text-slate-400">
+                                    ({catMap.get(it.categoryId)?.name ?? "Cat."})
+                                  </span>
+                                  {it.isAnticipated && (
+                                    <Badge tone="info">
+                                      Antecipada
+                                      {it.originalInvoiceCycle
+                                        ? ` de ${formatYearMonthPt(it.originalInvoiceCycle)}`
+                                        : ""}
+                                    </Badge>
+                                  )}
+                                </div>
                               </td>
                               <td className="py-2">{it.sequence}/{it.installmentCount}</td>
                               <td className="py-2 text-right tabular-nums">{formatCentsBrl(it.amountCents, hideValues)}</td>
                               <td className="py-2 text-right tabular-nums text-sky-600 dark:text-sky-400">
-                                {parseCentsBigInt(it.adjustedCents) > 0n ? `-${formatCentsBrl(it.adjustedCents, hideValues)}` : "—"}
+                                {parseCentsBigInt(it.adjustedCents) > 0n ? (
+                                  <div>
+                                    <span>-{formatCentsBrl(it.adjustedCents, hideValues)}</span>
+                                    {parseCentsBigInt(it.anticipationDiscountCents) > 0n && (
+                                      <span className="block text-[10px] text-emerald-600 dark:text-emerald-400">
+                                        Desc. antecipação
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : (
+                                  "—"
+                                )}
                               </td>
                               <td className="py-2 text-right font-semibold tabular-nums">
                                 {formatCentsBrl(it.remainingCents, hideValues)}
@@ -1005,10 +1054,14 @@ export function CreditCardsPage() {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-semibold text-slate-900 dark:text-slate-100">{p.description}</span>
                         {p.hasCustomInstallments && <Badge tone="info">Parcelas personalizadas</Badge>}
+                        {p.hasActiveAnticipations && <Badge tone="info">Parcelas antecipadas</Badge>}
                         {p.hasCashPayments && <Badge tone="success">Com pagamento</Badge>}
                       </div>
                       <span className="text-[11px] text-slate-500">
                         {catMap.get(p.categoryId)?.name ?? "Categoria"}
+                        {parseCentsBigInt(p.anticipationDiscountCents) > 0n && (
+                          <> · Desc. antecipação: {formatCentsBrl(p.anticipationDiscountCents, hideValues)}</>
+                        )}
                       </span>
                     </td>
                     <td className="px-4 py-2.5">{cardMap.get(p.cardId)?.name ?? "Cartão"}</td>
@@ -1023,7 +1076,29 @@ export function CreditCardsPage() {
                       {formatCentsBrl(p.remainingCents, hideValues)}
                     </td>
                     <td className="px-4 py-2.5 text-right">
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        {canPurchaseAnticipate(p) && (
+                          <button
+                            type="button"
+                            onClick={() => setAnticipationModal({ purchaseId: p.id, tab: "anticipate" })}
+                            className="rounded-lg border border-brand-200 bg-brand-50 px-2.5 py-1 font-medium text-brand-700 hover:bg-brand-100 dark:border-brand-800 dark:bg-brand-950/40 dark:text-brand-300 dark:hover:bg-brand-900/40"
+                            aria-label={`Antecipar parcelas de ${p.description}`}
+                          >
+                            <FastForward className="inline h-3 w-3 mr-1" aria-hidden="true" />
+                            Antecipar parcelas
+                          </button>
+                        )}
+                        {(p.anticipations?.length ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setAnticipationModal({ purchaseId: p.id, tab: "history" })}
+                            className="rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                            aria-label={`Histórico de antecipações de ${p.description}`}
+                          >
+                            <History className="inline h-3 w-3 mr-1" aria-hidden="true" />
+                            Antecipações ({p.anticipations?.length ?? 0})
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openEditPurchase(p)}
@@ -1107,7 +1182,9 @@ export function CreditCardsPage() {
         <form onSubmit={submitPurchase} className="space-y-4">
           {purchaseHasLockedInvoices && (
             <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-              Esta compra possui pagamentos de fatura vinculados em uma ou mais faturas. Cartão, quantidade de parcelas, 1ª fatura e parcelas históricas não podem ser alterados; apenas parcelas em faturas sem pagamento podem ser ajustadas.
+              {editingPurchase?.hasActiveAnticipations
+                ? "Esta compra possui antecipação de parcelas ativa. Alterações estruturais e valores das parcelas antecipadas ficam bloqueados até a reversão da antecipação."
+                : "Esta compra possui pagamentos de fatura vinculados em uma ou mais faturas. Cartão, quantidade de parcelas, 1ª fatura e parcelas históricas não podem ser alterados; apenas parcelas em faturas sem pagamento podem ser ajustadas."}
             </p>
           )}
           <div className="grid gap-3 sm:grid-cols-2">
@@ -1381,6 +1458,28 @@ export function CreditCardsPage() {
           </div>
         </form>
       </Modal>
+
+      {/* Credit Installment Anticipation & History Modal */}
+      {(() => {
+        const antPurchase = anticipationModal ? purchaseMap.get(anticipationModal.purchaseId) ?? null : null;
+        const antCard = antPurchase ? cardMap.get(antPurchase.cardId) ?? null : null;
+        const antCardInvoices = antPurchase ? invoices.filter((inv) => inv.cardId === antPurchase.cardId) : [];
+        return (
+          <CreditAnticipationModal
+            open={Boolean(anticipationModal && antPurchase)}
+            purchase={antPurchase}
+            card={antCard}
+            cardInvoices={antCardInvoices}
+            initialTab={anticipationModal?.tab ?? "anticipate"}
+            hideValues={hideValues}
+            isPending={commandMutation.isPending}
+            onClose={() => setAnticipationModal(null)}
+            onExecuteCommand={({ command, payload, revs, operationId, onSuccess }) =>
+              commandMutation.mutate({ command, payload, revs, operationId }, { onSuccess })
+            }
+          />
+        );
+      })()}
     </div>
   );
 }

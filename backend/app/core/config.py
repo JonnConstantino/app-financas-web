@@ -8,6 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SERVER_CAPABILITIES: tuple[str, ...] = (
     "credit_purchase.custom_installments.v1",
+    "credit_purchase.installment_anticipation.v1",
+    "loan.partial_anticipation.v1",
     "recurring.calendar_policy.v1",
 )
 

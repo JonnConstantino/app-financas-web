@@ -10,9 +10,11 @@ from app.core.security import ensure_utc
 from app.domain.dates import YearMonth
 from app.domain.enums import (
     AccountType,
+    AnticipationStatus,
     BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
+    CreditAdjustmentKind,
     GoalState,
     HolidayCalendar,
     OccurrenceStatus,
@@ -29,6 +31,8 @@ from app.domain.finance.models import (
     CreditAdjustment,
     CreditCard,
     CreditInstallment,
+    CreditInstallmentAnticipation,
+    CreditInstallmentAnticipationItem,
     CreditPurchase,
     FinanceSnapshot,
     Goal,
@@ -39,6 +43,8 @@ from app.domain.finance.models import (
     Loan,
     LoanAdjustment,
     LoanInstallment,
+    LoanInstallmentAnticipation,
+    LoanInstallmentAnticipationItem,
     LoanPayment,
     RecurringOccurrence,
     RecurringRule,
@@ -53,6 +59,8 @@ from app.infrastructure.db.models.finance import (
     CategoryRecord,
     CreditAdjustmentRecord,
     CreditCardRecord,
+    CreditInstallmentAnticipationItemRecord,
+    CreditInstallmentAnticipationRecord,
     CreditInstallmentRecord,
     CreditPurchaseRecord,
     GoalRecord,
@@ -61,6 +69,8 @@ from app.infrastructure.db.models.finance import (
     InvoicePaymentRecord,
     InvoiceRecord,
     LoanAdjustmentRecord,
+    LoanInstallmentAnticipationItemRecord,
+    LoanInstallmentAnticipationRecord,
     LoanInstallmentRecord,
     LoanPaymentRecord,
     LoanRecord,
@@ -266,8 +276,48 @@ def load_consistent_snapshot(db: Session) -> FinanceSnapshot:
                 reason=r.reason,
                 created_at=ensure_utc(r.created_at),
                 updated_at=ensure_utc(r.updated_at),
+                kind=CreditAdjustmentKind(r.kind or CreditAdjustmentKind.REFUND.value),
+                installment_id=r.installment_id,
+                anticipation_id=r.anticipation_id,
             )
             for r in db.scalars(select(CreditAdjustmentRecord)).all()
+        ),
+        credit_installment_anticipations=tuple(
+            CreditInstallmentAnticipation(
+                id=r.id,
+                purchase_id=r.purchase_id,
+                card_id=r.card_id,
+                target_invoice_id=r.target_invoice_id,
+                target_cycle=YearMonth.parse(r.target_cycle),
+                date=r.date,
+                nominal_total_cents=r.nominal_total_cents,
+                discount_cents=r.discount_cents,
+                net_total_cents=r.net_total_cents,
+                note=r.note,
+                status=AnticipationStatus(r.status),
+                reversed_at=ensure_utc(r.reversed_at) if r.reversed_at else None,
+                reversal_reason=r.reversal_reason,
+                created_at=ensure_utc(r.created_at),
+                updated_at=ensure_utc(r.updated_at),
+            )
+            for r in db.scalars(select(CreditInstallmentAnticipationRecord)).all()
+        ),
+        credit_installment_anticipation_items=tuple(
+            CreditInstallmentAnticipationItem(
+                id=r.id,
+                anticipation_id=r.anticipation_id,
+                installment_id=r.installment_id,
+                sequence=r.sequence,
+                from_invoice_id=r.from_invoice_id,
+                from_cycle=YearMonth.parse(r.from_cycle),
+                to_invoice_id=r.to_invoice_id,
+                to_cycle=YearMonth.parse(r.to_cycle),
+                nominal_amount_cents=r.nominal_amount_cents,
+                discount_allocated_cents=r.discount_allocated_cents,
+                net_amount_cents=r.net_amount_cents,
+                created_at=ensure_utc(r.created_at),
+            )
+            for r in db.scalars(select(CreditInstallmentAnticipationItemRecord)).all()
         ),
         loans=tuple(
             Loan(
@@ -316,6 +366,7 @@ def load_consistent_snapshot(db: Session) -> FinanceSnapshot:
                 note=r.note,
                 created_at=ensure_utc(r.created_at),
                 updated_at=ensure_utc(r.updated_at),
+                anticipation_id=r.anticipation_id,
             )
             for r in db.scalars(select(LoanPaymentRecord)).all()
         ),
@@ -329,8 +380,45 @@ def load_consistent_snapshot(db: Session) -> FinanceSnapshot:
                 reason=r.reason,
                 created_at=ensure_utc(r.created_at),
                 updated_at=ensure_utc(r.updated_at),
+                anticipation_id=r.anticipation_id,
             )
             for r in db.scalars(select(LoanAdjustmentRecord)).all()
+        ),
+        loan_installment_anticipations=tuple(
+            LoanInstallmentAnticipation(
+                id=r.id,
+                loan_id=r.loan_id,
+                account_id=r.account_id,
+                date=r.date,
+                time=r.time,
+                nominal_total_cents=r.nominal_total_cents,
+                actual_pay_cents=r.actual_pay_cents,
+                discount_cents=r.discount_cents,
+                note=r.note,
+                status=AnticipationStatus(r.status),
+                reversed_at=ensure_utc(r.reversed_at) if r.reversed_at else None,
+                reversal_reason=r.reversal_reason,
+                created_at=ensure_utc(r.created_at),
+                updated_at=ensure_utc(r.updated_at),
+            )
+            for r in db.scalars(select(LoanInstallmentAnticipationRecord)).all()
+        ),
+        loan_installment_anticipation_items=tuple(
+            LoanInstallmentAnticipationItem(
+                id=r.id,
+                anticipation_id=r.anticipation_id,
+                installment_id=r.installment_id,
+                sequence=r.sequence,
+                due_date=r.due_date,
+                nominal_remaining_cents=r.nominal_remaining_cents,
+                paid_cents=r.paid_cents,
+                discount_cents=r.discount_cents,
+                payment_id=r.payment_id,
+                cash_transaction_id=r.cash_transaction_id,
+                adjustment_id=r.adjustment_id,
+                created_at=ensure_utc(r.created_at),
+            )
+            for r in db.scalars(select(LoanInstallmentAnticipationItemRecord)).all()
         ),
         recurring_rules=tuple(
             RecurringRule(
@@ -571,11 +659,47 @@ def serialize_entity(entity_type: str, rec: Any) -> dict[str, Any]:
             "id": rec.id,
             "purchaseId": rec.purchase_id,
             "invoiceId": rec.invoice_id,
+            "installmentId": rec.installment_id,
+            "anticipationId": rec.anticipation_id,
+            "kind": rec.kind or CreditAdjustmentKind.REFUND.value,
             "amountCents": str(rec.amount_cents),
             "date": rec.date.isoformat(),
             "reason": rec.reason,
             "createdAt": fmt_utc(rec.created_at),
             "updatedAt": fmt_utc(rec.updated_at),
+        }
+    if entity_type == "credit_installment_anticipation":
+        return {
+            "id": rec.id,
+            "purchaseId": rec.purchase_id,
+            "cardId": rec.card_id,
+            "targetInvoiceId": rec.target_invoice_id,
+            "targetCycle": rec.target_cycle,
+            "date": rec.date.isoformat(),
+            "nominalTotalCents": str(rec.nominal_total_cents),
+            "discountCents": str(rec.discount_cents),
+            "netTotalCents": str(rec.net_total_cents),
+            "note": rec.note,
+            "status": rec.status,
+            "reversedAt": fmt_utc(rec.reversed_at) if rec.reversed_at else None,
+            "reversalReason": rec.reversal_reason,
+            "createdAt": fmt_utc(rec.created_at),
+            "updatedAt": fmt_utc(rec.updated_at),
+        }
+    if entity_type == "credit_installment_anticipation_item":
+        return {
+            "id": rec.id,
+            "anticipationId": rec.anticipation_id,
+            "installmentId": rec.installment_id,
+            "sequence": rec.sequence,
+            "fromInvoiceId": rec.from_invoice_id,
+            "fromCycle": rec.from_cycle,
+            "toInvoiceId": rec.to_invoice_id,
+            "toCycle": rec.to_cycle,
+            "nominalAmountCents": str(rec.nominal_amount_cents),
+            "discountAllocatedCents": str(rec.discount_allocated_cents),
+            "netAmountCents": str(rec.net_amount_cents),
+            "createdAt": fmt_utc(rec.created_at),
         }
     if entity_type == "loan":
         return {
@@ -613,6 +737,7 @@ def serialize_entity(entity_type: str, rec: Any) -> dict[str, Any]:
             "id": rec.id,
             "installmentId": rec.installment_id,
             "accountId": rec.account_id,
+            "anticipationId": rec.anticipation_id,
             "amountCents": str(rec.amount_cents),
             "date": rec.date.isoformat(),
             "time": fmt_time(rec.time),
@@ -626,11 +751,44 @@ def serialize_entity(entity_type: str, rec: Any) -> dict[str, Any]:
             "id": rec.id,
             "loanId": rec.loan_id,
             "installmentId": rec.installment_id,
+            "anticipationId": rec.anticipation_id,
             "reductionCents": str(rec.reduction_cents),
             "date": rec.date.isoformat(),
             "reason": rec.reason,
             "createdAt": fmt_utc(rec.created_at),
             "updatedAt": fmt_utc(rec.updated_at),
+        }
+    if entity_type == "loan_installment_anticipation":
+        return {
+            "id": rec.id,
+            "loanId": rec.loan_id,
+            "accountId": rec.account_id,
+            "date": rec.date.isoformat(),
+            "time": fmt_time(rec.time),
+            "nominalTotalCents": str(rec.nominal_total_cents),
+            "actualPayCents": str(rec.actual_pay_cents),
+            "discountCents": str(rec.discount_cents),
+            "note": rec.note,
+            "status": rec.status,
+            "reversedAt": fmt_utc(rec.reversed_at) if rec.reversed_at else None,
+            "reversalReason": rec.reversal_reason,
+            "createdAt": fmt_utc(rec.created_at),
+            "updatedAt": fmt_utc(rec.updated_at),
+        }
+    if entity_type == "loan_installment_anticipation_item":
+        return {
+            "id": rec.id,
+            "anticipationId": rec.anticipation_id,
+            "installmentId": rec.installment_id,
+            "sequence": rec.sequence,
+            "dueDate": rec.due_date.isoformat(),
+            "nominalRemainingCents": str(rec.nominal_remaining_cents),
+            "paidCents": str(rec.paid_cents),
+            "discountCents": str(rec.discount_cents),
+            "paymentId": rec.payment_id,
+            "cashTransactionId": rec.cash_transaction_id,
+            "adjustmentId": rec.adjustment_id,
+            "createdAt": fmt_utc(rec.created_at),
         }
     if entity_type == "recurring_rule":
         return {
@@ -732,10 +890,14 @@ ENTITY_MODEL_MAP: dict[str, type[Any]] = {
     "invoice_payment": InvoicePaymentRecord,
     "invoice_allocation": InvoiceAllocationRecord,
     "credit_adjustment": CreditAdjustmentRecord,
+    "credit_installment_anticipation": CreditInstallmentAnticipationRecord,
+    "credit_installment_anticipation_item": CreditInstallmentAnticipationItemRecord,
     "loan": LoanRecord,
     "loan_installment": LoanInstallmentRecord,
     "loan_payment": LoanPaymentRecord,
     "loan_adjustment": LoanAdjustmentRecord,
+    "loan_installment_anticipation": LoanInstallmentAnticipationRecord,
+    "loan_installment_anticipation_item": LoanInstallmentAnticipationItemRecord,
     "recurring_rule": RecurringRuleRecord,
     "recurring_occurrence": RecurringOccurrenceRecord,
     "budget": BudgetRecord,
@@ -758,10 +920,14 @@ def serialize_db_snapshot_for_sync(db: Session) -> dict[str, list[dict[str, Any]
         "invoicePayments": [serialize_entity("invoice_payment", r) for r in db.scalars(select(InvoicePaymentRecord).order_by(InvoicePaymentRecord.id)).all()],
         "invoiceAllocations": [serialize_entity("invoice_allocation", r) for r in db.scalars(select(InvoiceAllocationRecord).order_by(InvoiceAllocationRecord.id)).all()],
         "creditAdjustments": [serialize_entity("credit_adjustment", r) for r in db.scalars(select(CreditAdjustmentRecord).order_by(CreditAdjustmentRecord.id)).all()],
+        "creditInstallmentAnticipations": [serialize_entity("credit_installment_anticipation", r) for r in db.scalars(select(CreditInstallmentAnticipationRecord).order_by(CreditInstallmentAnticipationRecord.id)).all()],
+        "creditInstallmentAnticipationItems": [serialize_entity("credit_installment_anticipation_item", r) for r in db.scalars(select(CreditInstallmentAnticipationItemRecord).order_by(CreditInstallmentAnticipationItemRecord.id)).all()],
         "loans": [serialize_entity("loan", r) for r in db.scalars(select(LoanRecord).order_by(LoanRecord.id)).all()],
         "loanInstallments": [serialize_entity("loan_installment", r) for r in db.scalars(select(LoanInstallmentRecord).order_by(LoanInstallmentRecord.id)).all()],
         "loanPayments": [serialize_entity("loan_payment", r) for r in db.scalars(select(LoanPaymentRecord).order_by(LoanPaymentRecord.id)).all()],
         "loanAdjustments": [serialize_entity("loan_adjustment", r) for r in db.scalars(select(LoanAdjustmentRecord).order_by(LoanAdjustmentRecord.id)).all()],
+        "loanInstallmentAnticipations": [serialize_entity("loan_installment_anticipation", r) for r in db.scalars(select(LoanInstallmentAnticipationRecord).order_by(LoanInstallmentAnticipationRecord.id)).all()],
+        "loanInstallmentAnticipationItems": [serialize_entity("loan_installment_anticipation_item", r) for r in db.scalars(select(LoanInstallmentAnticipationItemRecord).order_by(LoanInstallmentAnticipationItemRecord.id)).all()],
         "recurringRules": [serialize_entity("recurring_rule", r) for r in db.scalars(select(RecurringRuleRecord).order_by(RecurringRuleRecord.id)).all()],
         "recurringOccurrences": [serialize_entity("recurring_occurrence", r) for r in db.scalars(select(RecurringOccurrenceRecord).order_by(RecurringOccurrenceRecord.id)).all()],
         "budgets": [serialize_entity("budget", r) for r in db.scalars(select(BudgetRecord).order_by(BudgetRecord.id)).all()],
@@ -932,8 +1098,48 @@ def sync_snapshot_dict_to_domain(payload: dict[str, Any]) -> FinanceSnapshot:
                 reason=x["reason"],
                 created_at=parse_utc(x["createdAt"]),
                 updated_at=parse_utc(x["updatedAt"]),
+                kind=CreditAdjustmentKind(x.get("kind") or CreditAdjustmentKind.REFUND.value),
+                installment_id=x.get("installmentId"),
+                anticipation_id=x.get("anticipationId"),
             )
             for x in payload.get("creditAdjustments", [])
+        ),
+        credit_installment_anticipations=tuple(
+            CreditInstallmentAnticipation(
+                id=x["id"],
+                purchase_id=x["purchaseId"],
+                card_id=x["cardId"],
+                target_invoice_id=x["targetInvoiceId"],
+                target_cycle=YearMonth.parse(x["targetCycle"]),
+                date=date.fromisoformat(x["date"]),
+                nominal_total_cents=parse_cents_string(x["nominalTotalCents"], require_positive=True),
+                discount_cents=parse_cents_string(x["discountCents"]),
+                net_total_cents=parse_cents_string(x["netTotalCents"]),
+                note=x.get("note"),
+                status=AnticipationStatus(x["status"]),
+                reversed_at=parse_utc(x["reversedAt"]) if x.get("reversedAt") else None,
+                reversal_reason=x.get("reversalReason"),
+                created_at=parse_utc(x["createdAt"]),
+                updated_at=parse_utc(x["updatedAt"]),
+            )
+            for x in payload.get("creditInstallmentAnticipations", [])
+        ),
+        credit_installment_anticipation_items=tuple(
+            CreditInstallmentAnticipationItem(
+                id=x["id"],
+                anticipation_id=x["anticipationId"],
+                installment_id=x["installmentId"],
+                sequence=int(x["sequence"]),
+                from_invoice_id=x["fromInvoiceId"],
+                from_cycle=YearMonth.parse(x["fromCycle"]),
+                to_invoice_id=x["toInvoiceId"],
+                to_cycle=YearMonth.parse(x["toCycle"]),
+                nominal_amount_cents=parse_cents_string(x["nominalAmountCents"], require_positive=True),
+                discount_allocated_cents=parse_cents_string(x["discountAllocatedCents"]),
+                net_amount_cents=parse_cents_string(x["netAmountCents"]),
+                created_at=parse_utc(x["createdAt"]),
+            )
+            for x in payload.get("creditInstallmentAnticipationItems", [])
         ),
         loans=tuple(
             Loan(
@@ -982,6 +1188,7 @@ def sync_snapshot_dict_to_domain(payload: dict[str, Any]) -> FinanceSnapshot:
                 note=x.get("note"),
                 created_at=parse_utc(x["createdAt"]),
                 updated_at=parse_utc(x["updatedAt"]),
+                anticipation_id=x.get("anticipationId"),
             )
             for x in payload.get("loanPayments", [])
         ),
@@ -995,8 +1202,45 @@ def sync_snapshot_dict_to_domain(payload: dict[str, Any]) -> FinanceSnapshot:
                 reason=x["reason"],
                 created_at=parse_utc(x["createdAt"]),
                 updated_at=parse_utc(x["updatedAt"]),
+                anticipation_id=x.get("anticipationId"),
             )
             for x in payload.get("loanAdjustments", [])
+        ),
+        loan_installment_anticipations=tuple(
+            LoanInstallmentAnticipation(
+                id=x["id"],
+                loan_id=x["loanId"],
+                account_id=x["accountId"],
+                date=date.fromisoformat(x["date"]),
+                time=parse_opt_time(x.get("time")),
+                nominal_total_cents=parse_cents_string(x["nominalTotalCents"], require_positive=True),
+                actual_pay_cents=parse_cents_string(x["actualPayCents"], require_positive=True),
+                discount_cents=parse_cents_string(x["discountCents"]),
+                note=x.get("note"),
+                status=AnticipationStatus(x["status"]),
+                reversed_at=parse_utc(x["reversedAt"]) if x.get("reversedAt") else None,
+                reversal_reason=x.get("reversalReason"),
+                created_at=parse_utc(x["createdAt"]),
+                updated_at=parse_utc(x["updatedAt"]),
+            )
+            for x in payload.get("loanInstallmentAnticipations", [])
+        ),
+        loan_installment_anticipation_items=tuple(
+            LoanInstallmentAnticipationItem(
+                id=x["id"],
+                anticipation_id=x["anticipationId"],
+                installment_id=x["installmentId"],
+                sequence=int(x["sequence"]),
+                due_date=date.fromisoformat(x["dueDate"]),
+                nominal_remaining_cents=parse_cents_string(x["nominalRemainingCents"], require_positive=True),
+                paid_cents=parse_cents_string(x["paidCents"]),
+                discount_cents=parse_cents_string(x["discountCents"]),
+                payment_id=x.get("paymentId"),
+                cash_transaction_id=x.get("cashTransactionId"),
+                adjustment_id=x.get("adjustmentId"),
+                created_at=parse_utc(x["createdAt"]),
+            )
+            for x in payload.get("loanInstallmentAnticipationItems", [])
         ),
         recurring_rules=tuple(
             RecurringRule(
@@ -1115,9 +1359,13 @@ def replace_financial_tables_in_transaction(db: Session, snapshot: FinanceSnapsh
         RecurringRuleRecord,
         LoanAdjustmentRecord,
         LoanPaymentRecord,
+        LoanInstallmentAnticipationItemRecord,
+        LoanInstallmentAnticipationRecord,
         LoanInstallmentRecord,
         LoanRecord,
         CreditAdjustmentRecord,
+        CreditInstallmentAnticipationItemRecord,
+        CreditInstallmentAnticipationRecord,
         InvoiceAllocationRecord,
         InvoicePaymentRecord,
         CreditInstallmentRecord,
@@ -1321,12 +1569,58 @@ def replace_financial_tables_in_transaction(db: Session, snapshot: FinanceSnapsh
         ],
     )
     add_all(
+        "credit_installment_anticipation",
+        [
+            CreditInstallmentAnticipationRecord(
+                id=a.id,
+                purchase_id=a.purchase_id,
+                card_id=a.card_id,
+                target_invoice_id=a.target_invoice_id,
+                target_cycle=str(a.target_cycle),
+                date=a.date,
+                nominal_total_cents=a.nominal_total_cents,
+                discount_cents=a.discount_cents,
+                net_total_cents=a.net_total_cents,
+                note=a.note,
+                status=a.status.value,
+                reversed_at=ensure_utc(a.reversed_at) if a.reversed_at else None,
+                reversal_reason=a.reversal_reason,
+                created_at=ensure_utc(a.created_at),
+                updated_at=ensure_utc(a.updated_at),
+            )
+            for a in snapshot.credit_installment_anticipations
+        ],
+    )
+    add_all(
+        "credit_installment_anticipation_item",
+        [
+            CreditInstallmentAnticipationItemRecord(
+                id=it.id,
+                anticipation_id=it.anticipation_id,
+                installment_id=it.installment_id,
+                sequence=it.sequence,
+                from_invoice_id=it.from_invoice_id,
+                from_cycle=str(it.from_cycle),
+                to_invoice_id=it.to_invoice_id,
+                to_cycle=str(it.to_cycle),
+                nominal_amount_cents=it.nominal_amount_cents,
+                discount_allocated_cents=it.discount_allocated_cents,
+                net_amount_cents=it.net_amount_cents,
+                created_at=ensure_utc(it.created_at),
+            )
+            for it in snapshot.credit_installment_anticipation_items
+        ],
+    )
+    add_all(
         "credit_adjustment",
         [
             CreditAdjustmentRecord(
                 id=ca.id,
                 purchase_id=ca.purchase_id,
                 invoice_id=ca.invoice_id,
+                installment_id=ca.installment_id,
+                anticipation_id=ca.anticipation_id,
+                kind=ca.kind.value,
                 amount_cents=ca.amount_cents,
                 date=ca.date,
                 reason=ca.reason,
@@ -1378,12 +1672,55 @@ def replace_financial_tables_in_transaction(db: Session, snapshot: FinanceSnapsh
         ],
     )
     add_all(
+        "loan_installment_anticipation",
+        [
+            LoanInstallmentAnticipationRecord(
+                id=a.id,
+                loan_id=a.loan_id,
+                account_id=a.account_id,
+                date=a.date,
+                time=a.time,
+                nominal_total_cents=a.nominal_total_cents,
+                actual_pay_cents=a.actual_pay_cents,
+                discount_cents=a.discount_cents,
+                note=a.note,
+                status=a.status.value,
+                reversed_at=ensure_utc(a.reversed_at) if a.reversed_at else None,
+                reversal_reason=a.reversal_reason,
+                created_at=ensure_utc(a.created_at),
+                updated_at=ensure_utc(a.updated_at),
+            )
+            for a in snapshot.loan_installment_anticipations
+        ],
+    )
+    add_all(
+        "loan_installment_anticipation_item",
+        [
+            LoanInstallmentAnticipationItemRecord(
+                id=it.id,
+                anticipation_id=it.anticipation_id,
+                installment_id=it.installment_id,
+                sequence=it.sequence,
+                due_date=it.due_date,
+                nominal_remaining_cents=it.nominal_remaining_cents,
+                paid_cents=it.paid_cents,
+                discount_cents=it.discount_cents,
+                payment_id=it.payment_id,
+                cash_transaction_id=it.cash_transaction_id,
+                adjustment_id=it.adjustment_id,
+                created_at=ensure_utc(it.created_at),
+            )
+            for it in snapshot.loan_installment_anticipation_items
+        ],
+    )
+    add_all(
         "loan_payment",
         [
             LoanPaymentRecord(
                 id=lp.id,
                 installment_id=lp.installment_id,
                 account_id=lp.account_id,
+                anticipation_id=lp.anticipation_id,
                 amount_cents=lp.amount_cents,
                 date=lp.date,
                 time=lp.time,
@@ -1402,6 +1739,7 @@ def replace_financial_tables_in_transaction(db: Session, snapshot: FinanceSnapsh
                 id=la.id,
                 loan_id=la.loan_id,
                 installment_id=la.installment_id,
+                anticipation_id=la.anticipation_id,
                 reduction_cents=la.reduction_cents,
                 date=la.date,
                 reason=la.reason,

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import anticipationFixture from "../../../contracts/fixtures/installment_anticipation_v1.json";
 
 import {
   centsToInputValue,
+  distributeProportionalCents,
   formatCentsBrl,
   isCustomInstallmentDistribution,
   parseBrlToCentsString,
@@ -58,5 +60,14 @@ describe("money utilities (BigInt exact cents parity)", () => {
       "5000",
     ]);
     expect(redistributeInstallmentsCents("100", 3, { 0: "99" })).toBeNull();
+  });
+
+  it("distributes anticipation discounts/payments proportionally matching shared Android/Python fixtures", () => {
+    for (const c of anticipationFixture.proportionalDistributionCases) {
+      const got = distributeProportionalCents(c.totalToDistributeCents, c.items);
+      expect(got).toEqual(c.expectedById);
+      const sum = Object.values(got).reduce((acc, v) => acc + BigInt(v), 0n);
+      expect(sum.toString()).toBe(c.totalToDistributeCents);
+    }
   });
 });

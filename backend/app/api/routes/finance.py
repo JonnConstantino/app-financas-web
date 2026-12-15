@@ -17,7 +17,11 @@ from app.api.deps import (
     require_web_session_with_csrf,
 )
 from app.application.command_executor import execute_operation
-from app.application.command_handlers import _recurring_rule_record_to_domain
+from app.application.command_handlers import (
+    _recurring_rule_record_to_domain,
+    evaluate_credit_anticipation_reversal_block,
+    evaluate_loan_anticipation_reversal_block,
+)
 from app.application.dataset_service import ensure_dataset_state
 from app.application.snapshot_mapper import (
     fmt_time,
@@ -36,7 +40,7 @@ from app.domain.dates import (
     resolve_period,
     rolling_horizon_end,
 )
-from app.domain.enums import FinancialMode, PeriodPreset
+from app.domain.enums import AnticipationStatus, CreditAdjustmentKind, FinancialMode, PeriodPreset
 from app.domain.finance.account_balance_engine import AccountBalanceEngine
 from app.domain.finance.credit_card_engine import CreditCardEngine
 from app.domain.finance.financial_report_engine import FinancialReportEngine, ReportFilter
@@ -48,7 +52,11 @@ from app.infrastructure.db.models.auth import OwnerAccount, WebSession
 from app.infrastructure.db.models.finance import (
     AccountRecord,
     CategoryRecord,
+    CreditInstallmentAnticipationItemRecord,
+    CreditInstallmentAnticipationRecord,
     CreditPurchaseRecord,
+    LoanInstallmentAnticipationItemRecord,
+    LoanInstallmentAnticipationRecord,
     RecurringOccurrenceRecord,
     RecurringRuleRecord,
     ReminderPreferenceRecord,
@@ -502,6 +510,50 @@ def update_credit_purchase_web(
     )
 
 
+@router.post("/credit-purchases/{purchase_id}/anticipations")
+def anticipate_credit_purchase_web(
+    purchase_id: str,
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    payload = {**body.payload, "purchaseId": purchase_id}
+    payload.setdefault("id", str(uuid.uuid4()))
+    return _execute_web_command(
+        db, settings, request,
+        command="creditPurchase.anticipateInstallments",
+        payload=payload,
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.post("/credit-purchases/{purchase_id}/anticipations/{anticipation_id}/reverse")
+def reverse_credit_purchase_anticipation_web(
+    purchase_id: str,
+    anticipation_id: str,
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    payload = {**body.payload, "purchaseId": purchase_id, "anticipationId": anticipation_id}
+    return _execute_web_command(
+        db, settings, request,
+        command="creditPurchase.reverseAnticipation",
+        payload=payload,
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
 @router.post("/invoices/{invoice_id}/payments")
 def pay_invoice_web(
     invoice_id: str,
@@ -560,6 +612,50 @@ def settle_loan_early_web(
         db, settings, request,
         command="loan.settleEarly",
         payload={**body.payload, "loanId": loan_id},
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.post("/loans/{loan_id}/anticipations")
+def anticipate_loan_web(
+    loan_id: str,
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    payload = {**body.payload, "loanId": loan_id}
+    payload.setdefault("id", str(uuid.uuid4()))
+    return _execute_web_command(
+        db, settings, request,
+        command="loan.anticipateInstallments",
+        payload=payload,
+        expected_revisions=[r.model_dump() for r in body.expectedRevisions],
+        operation_id=body.operationId,
+        idempotency_key=idempotency_key,
+    )
+
+
+@router.post("/loans/{loan_id}/anticipations/{anticipation_id}/reverse")
+def reverse_loan_anticipation_web(
+    loan_id: str,
+    anticipation_id: str,
+    body: WebDomainMutationBody,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session_with_csrf),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    payload = {**body.payload, "loanId": loan_id, "anticipationId": anticipation_id}
+    return _execute_web_command(
+        db, settings, request,
+        command="loan.reverseAnticipation",
+        payload=payload,
         expected_revisions=[r.model_dump() for r in body.expectedRevisions],
         operation_id=body.operationId,
         idempotency_key=idempotency_key,
@@ -1078,11 +1174,12 @@ def _calendar_day_events(
                 continue
             if category_id is not None and p.category_id != category_id:
                 continue
+            is_discount = adj.kind == CreditAdjustmentKind.ANTICIPATION_DISCOUNT
             events.append(
                 {
                     "id": adj.id,
-                    "kind": "CREDIT_REFUND",
-                    "title": f"Estorno: {p.description}",
+                    "kind": "CREDIT_ANTICIPATION_DISCOUNT" if is_discount else "CREDIT_REFUND",
+                    "title": f"{'Desconto antecipação' if is_discount else 'Estorno'}: {p.description}",
                     "amountCents": str(-adj.amount_cents),
                     "isIncome": False,
                     "isPending": False,
@@ -1498,6 +1595,14 @@ def list_invoices_web(
     invs = CreditCardEngine.build_invoice_summaries(snap, today)
     if cardId is not None:
         invs = [i for i in invs if i.card.id == cardId]
+    active_cc_ant_ids = {
+        a.id for a in snap.credit_installment_anticipations if a.status == AnticipationStatus.ACTIVE
+    }
+    active_ant_item_by_inst = {
+        it.installment_id: it
+        for it in snap.credit_installment_anticipation_items
+        if it.anticipation_id in active_cc_ant_ids
+    }
     return {
         "items": [
             {
@@ -1509,6 +1614,8 @@ def list_invoices_web(
                 "closingDate": inv.invoice.closing_date.isoformat(),
                 "dueDate": inv.invoice.due_date.isoformat(),
                 "grossCents": str(inv.gross_cents),
+                "refundCents": str(inv.refund_cents),
+                "anticipationDiscountCents": str(inv.anticipation_discount_cents),
                 "adjustmentCents": str(inv.adjustment_cents),
                 "netTotalCents": str(inv.net_total_cents),
                 "historicalPaidCents": str(inv.historical_paid_cents),
@@ -1528,10 +1635,18 @@ def list_invoices_web(
                         "sequence": it.installment.sequence,
                         "installmentCount": it.purchase.installment_count,
                         "amountCents": str(it.installment.amount_cents),
+                        "refundCents": str(it.refund_cents),
+                        "anticipationDiscountCents": str(it.anticipation_discount_cents),
                         "adjustedCents": str(it.adjusted_cents),
                         "netAmountCents": str(it.net_amount_cents),
                         "totalPaidCents": str(it.total_paid_cents),
                         "remainingCents": str(it.remaining_cents),
+                        "isAnticipated": it.installment.id in active_ant_item_by_inst,
+                        "originalInvoiceCycle": (
+                            str(active_ant_item_by_inst[it.installment.id].from_cycle)
+                            if it.installment.id in active_ant_item_by_inst
+                            else None
+                        ),
                     }
                     for it in inv.items
                 ],
@@ -1550,6 +1665,9 @@ def list_invoices_web(
                     {
                         "id": a.id,
                         "purchaseId": a.purchase_id,
+                        "installmentId": a.installment_id,
+                        "anticipationId": a.anticipation_id,
+                        "kind": a.kind.value,
                         "amountCents": str(a.amount_cents),
                         "date": a.date.isoformat(),
                         "reason": a.reason,
@@ -1565,12 +1683,88 @@ def list_invoices_web(
 def _serialize_credit_purchase_summary(
     ps: Any,
     *,
+    db: Session,
     revs: dict[tuple[str, str], str],
     inv_summaries_by_id: dict[str, Any],
     as_of_date: date,
 ) -> dict[str, Any]:
     p = ps.purchase
     amounts = [it.installment.amount_cents for it in ps.installments]
+
+    ant_rows = db.scalars(
+        select(CreditInstallmentAnticipationRecord)
+        .where(CreditInstallmentAnticipationRecord.purchase_id == p.id)
+        .order_by(CreditInstallmentAnticipationRecord.created_at.desc())
+    ).all()
+    ant_ids = [a.id for a in ant_rows]
+    ant_items_by_ant: dict[str, list[CreditInstallmentAnticipationItemRecord]] = {}
+    if ant_ids:
+        for ait in db.scalars(
+            select(CreditInstallmentAnticipationItemRecord)
+            .where(CreditInstallmentAnticipationItemRecord.anticipation_id.in_(ant_ids))
+            .order_by(CreditInstallmentAnticipationItemRecord.sequence.asc())
+        ).all():
+            ant_items_by_ant.setdefault(ait.anticipation_id, []).append(ait)
+
+    active_ant_item_by_inst: dict[str, CreditInstallmentAnticipationItemRecord] = {}
+    serialized_ants: list[dict[str, Any]] = []
+    for a in ant_rows:
+        aitems = ant_items_by_ant.get(a.id, [])
+        if a.status == AnticipationStatus.ACTIVE.value:
+            for ait in aitems:
+                active_ant_item_by_inst[ait.installment_id] = ait
+        block = evaluate_credit_anticipation_reversal_block(db, a, as_of_date) if a.status == AnticipationStatus.ACTIVE.value else ("ANTICIPATION_ALREADY_REVERSED", "Antecipação já revertida.")
+        serialized_ants.append(
+            {
+                "id": a.id,
+                "revision": revs.get(("credit_installment_anticipation", a.id), "1"),
+                "purchaseId": a.purchase_id,
+                "cardId": a.card_id,
+                "targetInvoiceId": a.target_invoice_id,
+                "targetCycle": a.target_cycle,
+                "date": a.date.isoformat(),
+                "nominalTotalCents": str(a.nominal_total_cents),
+                "discountCents": str(a.discount_cents),
+                "netTotalCents": str(a.net_total_cents),
+                "note": a.note,
+                "status": a.status,
+                "reversedAt": fmt_utc(a.reversed_at) if a.reversed_at else None,
+                "reversalReason": a.reversal_reason,
+                "createdAt": fmt_utc(a.created_at),
+                "canReverse": block is None,
+                "reverseBlockedReason": block[1] if block is not None else None,
+                "items": [
+                    {
+                        "id": ait.id,
+                        "installmentId": ait.installment_id,
+                        "sequence": ait.sequence,
+                        "fromInvoiceId": ait.from_invoice_id,
+                        "fromCycle": ait.from_cycle,
+                        "toInvoiceId": ait.to_invoice_id,
+                        "toCycle": ait.to_cycle,
+                        "nominalAmountCents": str(ait.nominal_amount_cents),
+                        "discountAllocatedCents": str(ait.discount_allocated_cents),
+                        "netAmountCents": str(ait.net_amount_cents),
+                    }
+                    for ait in aitems
+                ],
+            }
+        )
+
+    def _inst_anticipation_eligibility(it: Any) -> tuple[bool, str | None]:
+        if it.installment.id in active_ant_item_by_inst:
+            return (False, "Parcela já antecipada.")
+        if it.is_paid:
+            return (False, "Parcela já quitada.")
+        if it.historical_paid_cents > 0 or it.allocated_paid_cents > 0:
+            return (False, "Parcela parcialmente paga.")
+        if it.adjusted_cents > 0:
+            return (False, "Parcela possui estorno/ajuste registrado.")
+        inv_s = inv_summaries_by_id.get(it.invoice.id)
+        if inv_s is not None and inv_s.cash_paid_cents > 0:
+            return (False, "Fatura de origem já possui pagamento registrado.")
+        return (True, None)
+
     return {
         "id": p.id,
         "revision": revs.get(("credit_purchase", p.id), "1"),
@@ -1587,6 +1781,8 @@ def _serialize_credit_purchase_summary(
         "note": p.note,
         "createdAt": fmt_utc(p.created_at),
         "updatedAt": fmt_utc(p.updated_at),
+        "refundCents": str(ps.refund_cents),
+        "anticipationDiscountCents": str(ps.anticipation_discount_cents),
         "adjustmentCents": str(ps.adjustment_cents),
         "netTotalCents": str(ps.net_total_cents),
         "paidCents": str(ps.paid_cents),
@@ -1594,6 +1790,8 @@ def _serialize_credit_purchase_summary(
         "paidInstallmentCount": ps.paid_installment_count,
         "hasCashPayments": ps.has_cash_payments,
         "hasCustomInstallments": is_custom_installment_distribution(p.total_cents, amounts),
+        "hasActiveAnticipations": any(a.status == AnticipationStatus.ACTIVE.value for a in ant_rows),
+        "anticipations": serialized_ants,
         "installments": [
             {
                 "id": it.installment.id,
@@ -1612,6 +1810,8 @@ def _serialize_credit_purchase_summary(
                 "amountCents": str(it.installment.amount_cents),
                 "historicalPaidCents": str(it.installment.historical_paid_cents),
                 "isHistoricalPaid": it.installment.historical_paid_cents > 0,
+                "refundCents": str(it.refund_cents),
+                "anticipationDiscountCents": str(it.anticipation_discount_cents),
                 "adjustedCents": str(it.adjusted_cents),
                 "netAmountCents": str(it.net_amount_cents),
                 "allocatedPaidCents": str(it.allocated_paid_cents),
@@ -1624,6 +1824,24 @@ def _serialize_credit_purchase_summary(
                     if it.invoice.id in inv_summaries_by_id
                     else False
                 ),
+                "isAnticipated": it.installment.id in active_ant_item_by_inst,
+                "activeAnticipationId": (
+                    active_ant_item_by_inst[it.installment.id].anticipation_id
+                    if it.installment.id in active_ant_item_by_inst
+                    else None
+                ),
+                "originalInvoiceCycle": (
+                    active_ant_item_by_inst[it.installment.id].from_cycle
+                    if it.installment.id in active_ant_item_by_inst
+                    else None
+                ),
+                "anticipatedToCycle": (
+                    active_ant_item_by_inst[it.installment.id].to_cycle
+                    if it.installment.id in active_ant_item_by_inst
+                    else None
+                ),
+                "canAnticipate": _inst_anticipation_eligibility(it)[0],
+                "anticipationIneligibleReason": _inst_anticipation_eligibility(it)[1],
             }
             for it in ps.installments
         ],
@@ -1653,6 +1871,7 @@ def list_credit_purchases_web(
         "items": [
             _serialize_credit_purchase_summary(
                 ps,
+                db=db,
                 revs=revs,
                 inv_summaries_by_id=inv_summaries_by_id,
                 as_of_date=today,
@@ -1686,6 +1905,7 @@ def get_credit_purchase_web(
         raise AppError(status_code=404, code="PURCHASE_NOT_FOUND", message="Compra no cartão não encontrada.")
     return _serialize_credit_purchase_summary(
         ps,
+        db=db,
         revs=revs,
         inv_summaries_by_id=inv_summaries_by_id,
         as_of_date=today,
@@ -1705,8 +1925,71 @@ def list_loans_web(
     revs = _revisions_map(db, state.dataset_id)
     snap = load_consistent_snapshot(db)
     loans = LoanEngine.build_loan_summaries(snap, today)
-    return {
-        "items": [
+
+    all_loan_ants = db.scalars(
+        select(LoanInstallmentAnticipationRecord).order_by(LoanInstallmentAnticipationRecord.created_at.desc())
+    ).all()
+    ants_by_loan: dict[str, list[LoanInstallmentAnticipationRecord]] = {}
+    for la in all_loan_ants:
+        ants_by_loan.setdefault(la.loan_id, []).append(la)
+    all_loan_ant_items = db.scalars(
+        select(LoanInstallmentAnticipationItemRecord).order_by(LoanInstallmentAnticipationItemRecord.sequence.asc())
+    ).all()
+    ant_items_by_ant: dict[str, list[LoanInstallmentAnticipationItemRecord]] = {}
+    for lait in all_loan_ant_items:
+        ant_items_by_ant.setdefault(lait.anticipation_id, []).append(lait)
+
+    result_items: list[dict[str, Any]] = []
+    for ls in loans:
+        loan_ants = ants_by_loan.get(ls.loan.id, [])
+        active_ant_by_inst: dict[str, str] = {}
+        serialized_ants: list[dict[str, Any]] = []
+        for a in loan_ants:
+            aitems = ant_items_by_ant.get(a.id, [])
+            if a.status == AnticipationStatus.ACTIVE.value:
+                for ait in aitems:
+                    active_ant_by_inst[ait.installment_id] = a.id
+            block = (
+                evaluate_loan_anticipation_reversal_block(db, a)
+                if a.status == AnticipationStatus.ACTIVE.value
+                else ("ANTICIPATION_ALREADY_REVERSED", "Antecipação já revertida.")
+            )
+            serialized_ants.append(
+                {
+                    "id": a.id,
+                    "revision": revs.get(("loan_installment_anticipation", a.id), "1"),
+                    "loanId": a.loan_id,
+                    "accountId": a.account_id,
+                    "date": a.date.isoformat(),
+                    "time": fmt_time(a.time),
+                    "nominalTotalCents": str(a.nominal_total_cents),
+                    "actualPayCents": str(a.actual_pay_cents),
+                    "discountCents": str(a.discount_cents),
+                    "note": a.note,
+                    "status": a.status,
+                    "reversedAt": fmt_utc(a.reversed_at) if a.reversed_at else None,
+                    "reversalReason": a.reversal_reason,
+                    "createdAt": fmt_utc(a.created_at),
+                    "canReverse": block is None,
+                    "reverseBlockedReason": block[1] if block is not None else None,
+                    "items": [
+                        {
+                            "id": ait.id,
+                            "installmentId": ait.installment_id,
+                            "sequence": ait.sequence,
+                            "dueDate": ait.due_date.isoformat(),
+                            "nominalRemainingCents": str(ait.nominal_remaining_cents),
+                            "paidCents": str(ait.paid_cents),
+                            "discountCents": str(ait.discount_cents),
+                            "paymentId": ait.payment_id,
+                            "cashTransactionId": ait.cash_transaction_id,
+                            "adjustmentId": ait.adjustment_id,
+                        }
+                        for ait in aitems
+                    ],
+                }
+            )
+        result_items.append(
             {
                 "id": ls.loan.id,
                 "revision": revs.get(("loan", ls.loan.id), "1"),
@@ -1731,6 +2014,8 @@ def list_loans_web(
                 "monetaryProgressPercent": ls.monetary_progress_percent,
                 "isPaidOff": ls.is_paid_off,
                 "hasOverdue": ls.has_overdue,
+                "hasActiveAnticipations": any(a.status == AnticipationStatus.ACTIVE.value for a in loan_ants),
+                "anticipations": serialized_ants,
                 "installments": [
                     {
                         "id": inst.installment.id,
@@ -1743,6 +2028,8 @@ def list_loans_web(
                         "totalPaidCents": str(inst.total_paid_cents),
                         "remainingCents": str(inst.remaining_cents),
                         "state": inst.state.value,
+                        "isAnticipated": inst.installment.id in active_ant_by_inst,
+                        "activeAnticipationId": active_ant_by_inst.get(inst.installment.id),
                         "payments": [
                             {
                                 "id": p.id,
@@ -1751,6 +2038,7 @@ def list_loans_web(
                                 "amountCents": str(p.amount_cents),
                                 "date": p.date.isoformat(),
                                 "note": p.note,
+                                "anticipationId": p.anticipation_id,
                             }
                             for p in inst.payments
                         ],
@@ -1758,9 +2046,8 @@ def list_loans_web(
                     for inst in ls.installments
                 ],
             }
-            for ls in loans
-        ]
-    }
+        )
+    return {"items": result_items}
 
 
 def _ensure_rolling_recurring_horizon(

@@ -6,9 +6,11 @@ from datetime import date, datetime, time
 from app.domain.dates import YearMonth
 from app.domain.enums import (
     AccountType,
+    AnticipationStatus,
     BusinessDayAdjustment,
     CashFlowDirection,
     CategoryType,
+    CreditAdjustmentKind,
     GoalState,
     HolidayCalendar,
     OccurrenceStatus,
@@ -168,6 +170,44 @@ class CreditAdjustment:
     reason: str
     created_at: datetime
     updated_at: datetime
+    kind: CreditAdjustmentKind = CreditAdjustmentKind.REFUND
+    installment_id: str | None = None
+    anticipation_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CreditInstallmentAnticipation:
+    id: str
+    purchase_id: str
+    card_id: str
+    target_invoice_id: str
+    target_cycle: YearMonth
+    date: date
+    nominal_total_cents: int
+    discount_cents: int
+    net_total_cents: int
+    note: str | None
+    status: AnticipationStatus
+    reversed_at: datetime | None
+    reversal_reason: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class CreditInstallmentAnticipationItem:
+    id: str
+    anticipation_id: str
+    installment_id: str
+    sequence: int
+    from_invoice_id: str
+    from_cycle: YearMonth
+    to_invoice_id: str
+    to_cycle: YearMonth
+    nominal_amount_cents: int
+    discount_allocated_cents: int
+    net_amount_cents: int
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -215,6 +255,7 @@ class LoanPayment:
     note: str | None
     created_at: datetime
     updated_at: datetime
+    anticipation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -227,6 +268,41 @@ class LoanAdjustment:
     reason: str
     created_at: datetime
     updated_at: datetime
+    anticipation_id: str | None = None
+
+
+@dataclass(frozen=True)
+class LoanInstallmentAnticipation:
+    id: str
+    loan_id: str
+    account_id: str
+    date: date
+    time: time | None
+    nominal_total_cents: int
+    actual_pay_cents: int
+    discount_cents: int
+    note: str | None
+    status: AnticipationStatus
+    reversed_at: datetime | None
+    reversal_reason: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class LoanInstallmentAnticipationItem:
+    id: str
+    anticipation_id: str
+    installment_id: str
+    sequence: int
+    due_date: date
+    nominal_remaining_cents: int
+    paid_cents: int
+    discount_cents: int
+    payment_id: str | None
+    cash_transaction_id: str | None
+    adjustment_id: str | None
+    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -333,10 +409,14 @@ class FinanceSnapshot:
     invoice_payments: tuple[InvoicePayment, ...] = field(default_factory=tuple)
     invoice_allocations: tuple[InvoiceAllocation, ...] = field(default_factory=tuple)
     credit_adjustments: tuple[CreditAdjustment, ...] = field(default_factory=tuple)
+    credit_installment_anticipations: tuple[CreditInstallmentAnticipation, ...] = field(default_factory=tuple)
+    credit_installment_anticipation_items: tuple[CreditInstallmentAnticipationItem, ...] = field(default_factory=tuple)
     loans: tuple[Loan, ...] = field(default_factory=tuple)
     loan_installments: tuple[LoanInstallment, ...] = field(default_factory=tuple)
     loan_payments: tuple[LoanPayment, ...] = field(default_factory=tuple)
     loan_adjustments: tuple[LoanAdjustment, ...] = field(default_factory=tuple)
+    loan_installment_anticipations: tuple[LoanInstallmentAnticipation, ...] = field(default_factory=tuple)
+    loan_installment_anticipation_items: tuple[LoanInstallmentAnticipationItem, ...] = field(default_factory=tuple)
     recurring_rules: tuple[RecurringRule, ...] = field(default_factory=tuple)
     recurring_occurrences: tuple[RecurringOccurrence, ...] = field(default_factory=tuple)
     budgets: tuple[Budget, ...] = field(default_factory=tuple)

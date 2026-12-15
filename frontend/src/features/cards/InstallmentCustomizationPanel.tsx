@@ -54,7 +54,9 @@ export function buildInstallmentRowsMeta({
     const persisted = bySeq.get(seq);
     if (persisted) {
       let protectionReason: string | null = null;
-      if (persisted.hasCashPayments) {
+      if (persisted.isAnticipated) {
+        protectionReason = `Parcela antecipada (${persisted.originalInvoiceCycle ? formatYearMonthPt(persisted.originalInvoiceCycle) : "origem"} → ${formatYearMonthPt(persisted.invoiceCycle)}). Reverta a antecipação antes de alterar o valor.`;
+      } else if (persisted.hasCashPayments) {
         protectionReason = `Possui pagamento de fatura alocado (${formatCentsBrl(persisted.allocatedPaidCents)}). Estorne o pagamento antes de alterar.`;
       } else if (persisted.invoiceHasCashPayments) {
         protectionReason = `A fatura ${formatYearMonthPt(persisted.invoiceCycle)} já possui pagamento registrado.`;

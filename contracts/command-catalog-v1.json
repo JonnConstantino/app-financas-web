@@ -3,6 +3,8 @@
   "commandVersion": 1,
   "capabilities": [
     "credit_purchase.custom_installments.v1",
+    "credit_purchase.installment_anticipation.v1",
+    "loan.partial_anticipation.v1",
     "recurring.calendar_policy.v1"
   ],
   "androidReferenceRepo": "JonnConstantino/app-financas-android",
@@ -194,7 +196,27 @@
       "androidMethod": "FinanceRepository.deleteCreditPurchase",
       "requiredExpectedRevisions": ["credit_purchase:id"],
       "requiredPayloadFields": ["id"],
-      "affectedEntities": ["recurring_occurrence", "credit_adjustment", "credit_installment", "credit_purchase"]
+      "affectedEntities": ["recurring_occurrence", "credit_adjustment", "credit_installment_anticipation_item", "credit_installment_anticipation", "credit_installment", "credit_purchase"]
+    },
+    {
+      "command": "creditPurchase.anticipateInstallments",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.anticipateCreditPurchaseInstallments",
+      "requiredExpectedRevisions": ["credit_purchase:purchaseId"],
+      "recommendedExpectedRevisions": ["credit_card:cardId", "credit_installment:installmentId...", "invoice:targetInvoiceId"],
+      "requiredPayloadFields": ["id", "purchaseId", "installmentIds", "targetCycle", "date"],
+      "optionalPayloadFields": ["targetInvoiceCandidateId", "discountCents", "note", "confirmClosedInvoiceAdjustment", "items"],
+      "affectedEntities": ["invoice", "credit_installment_anticipation", "credit_installment", "credit_installment_anticipation_item", "credit_adjustment"]
+    },
+    {
+      "command": "creditPurchase.reverseAnticipation",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.reverseCreditPurchaseAnticipation",
+      "requiredExpectedRevisions": ["credit_installment_anticipation:anticipationId"],
+      "recommendedExpectedRevisions": ["credit_purchase:purchaseId", "credit_installment:installmentId..."],
+      "requiredPayloadFields": ["anticipationId"],
+      "optionalPayloadFields": ["purchaseId", "reason", "confirmClosedInvoiceAdjustment"],
+      "affectedEntities": ["credit_adjustment", "credit_installment", "credit_installment_anticipation"]
     },
     {
       "command": "invoice.pay",
@@ -261,12 +283,32 @@
       "affectedEntities": ["transaction", "loan_payment", "loan_adjustment"]
     },
     {
+      "command": "loan.anticipateInstallments",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.anticipateLoanInstallments",
+      "requiredExpectedRevisions": ["loan:loanId", "account:accountId"],
+      "recommendedExpectedRevisions": ["loan_installment:installmentId..."],
+      "requiredPayloadFields": ["id", "loanId", "accountId", "installmentIds", "actualPayCents", "date"],
+      "optionalPayloadFields": ["time", "note", "items"],
+      "affectedEntities": ["loan_installment_anticipation", "transaction", "loan_payment", "loan_adjustment", "loan_installment_anticipation_item"]
+    },
+    {
+      "command": "loan.reverseAnticipation",
+      "commandVersion": 1,
+      "androidMethod": "FinanceRepository.reverseLoanAnticipation",
+      "requiredExpectedRevisions": ["loan_installment_anticipation:anticipationId"],
+      "recommendedExpectedRevisions": ["loan:loanId"],
+      "requiredPayloadFields": ["anticipationId"],
+      "optionalPayloadFields": ["loanId", "reason"],
+      "affectedEntities": ["loan_payment", "transaction", "loan_adjustment", "loan_installment_anticipation"]
+    },
+    {
       "command": "loan.delete",
       "commandVersion": 1,
       "androidMethod": "FinanceRepository.deleteLoan",
       "requiredExpectedRevisions": ["loan:loanId"],
       "requiredPayloadFields": ["loanId"],
-      "affectedEntities": ["loan_adjustment", "loan_installment", "loan", "transaction"]
+      "affectedEntities": ["loan_adjustment", "loan_installment_anticipation_item", "loan_installment_anticipation", "loan_installment", "loan", "transaction"]
     },
     {
       "command": "recurringRule.create",

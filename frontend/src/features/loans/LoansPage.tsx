@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCheck, DollarSign, Plus, Trash2 } from "lucide-react";
+import { AlertTriangle, CheckCheck, DollarSign, FastForward, History, Plus, RotateCcw, Trash2 } from "lucide-react";
 
 import {
   financeApi,
@@ -33,6 +33,7 @@ import {
   splitInstallmentsCents,
   todayIsoLocal,
 } from "../../lib/money";
+import { LoanAnticipationModal } from "./LoanAnticipationModal";
 
 function addMonthsIso(iso: string, months: number): string {
   const [y, m, d] = iso.split("-").map((v) => Number.parseInt(v, 10));
@@ -76,6 +77,16 @@ export function LoansPage() {
   const [settleDate, setSettleDate] = useState(todayIsoLocal());
   const [settleReason, setSettleReason] = useState("Quitação antecipada com desconto");
 
+  // Partial anticipation modal + reversal state
+  const [anticipateLoanId, setAnticipateLoanId] = useState<string | null>(null);
+  const [reversingAnt, setReversingAnt] = useState<{
+    loanId: string;
+    loanRevision: string;
+    antId: string;
+    antRevision: string;
+  } | null>(null);
+  const [reverseReason, setReverseReason] = useState("");
+
   const accountsQuery = useQuery({ queryKey: ["accounts"], queryFn: () => financeApi.listAccounts(true) });
   const loansQuery = useQuery({ queryKey: ["loans"], queryFn: financeApi.listLoans });
 
@@ -84,11 +95,13 @@ export function LoansPage() {
       command,
       payload,
       revs,
+      operationId,
     }: {
       command: string;
       payload: Record<string, unknown>;
       revs?: Array<{ type: string; id: string; revision: string }>;
-    }) => financeApi.executeCommand(command, payload, revs ?? []),
+      operationId?: string;
+    }) => financeApi.executeCommand(command, payload, revs ?? [], operationId),
     onSuccess: async (res) => {
       setError(null);
       await invalidateAllFinancialQueries(queryClient);
@@ -285,19 +298,28 @@ export function LoansPage() {
                     </p>
                   </div>
                   {!loan.isPaidOff && activeAccounts.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSettleLoan(loan);
-                        setSettleAccId(loan.defaultPayerAccountId ?? activeAccounts[0]?.id ?? "");
-                        setSettleAmt(centsToInputValue(loan.remainingCents));
-                        setSettleDate(todayIsoLocal());
-                        setSettleReason("Quitação antecipada com desconto");
-                      }}
-                      className={btnPrimary}
-                    >
-                      <CheckCheck className="h-4 w-4" /> Quitar antecipado
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setAnticipateLoanId(loan.id)}
+                        className={btnSecondary}
+                      >
+                        <FastForward className="h-4 w-4" aria-hidden="true" /> Antecipar parcelas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettleLoan(loan);
+                          setSettleAccId(loan.defaultPayerAccountId ?? activeAccounts[0]?.id ?? "");
+                          setSettleAmt(centsToInputValue(loan.remainingCents));
+                          setSettleDate(todayIsoLocal());
+                          setSettleReason("Quitação antecipada com desconto");
+                        }}
+                        className={btnPrimary}
+                      >
+                        <CheckCheck className="h-4 w-4" /> Quitar antecipado
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -333,7 +355,12 @@ export function LoansPage() {
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {loan.installments.map((inst) => (
                       <tr key={inst.id}>
-                        <td className="py-2 font-medium">{inst.sequence}/{loan.totalInstallmentCount}</td>
+                        <td className="py-2 font-medium">
+                          <div className="flex items-center gap-1.5">
+                            <span>{inst.sequence}/{loan.totalInstallmentCount}</span>
+                            {inst.isAnticipated && <Badge tone="info">Antecipada</Badge>}
+                          </div>
+                        </td>
                         <td className="py-2 tabular-nums">{formatDateBr(inst.dueDate)}</td>
                         <td className="py-2 text-right tabular-nums">{formatCentsBrl(inst.amountCents, hideValues)}</td>
                         <td className="py-2 text-right tabular-nums text-sky-600">
@@ -380,22 +407,32 @@ export function LoansPage() {
                                 <DollarSign className="h-3 w-3" /> Pagar
                               </button>
                             )}
-                            {inst.payments.map((p) => (
-                              <button
-                                key={p.id}
-                                type="button"
-                                onClick={() =>
-                                  commandMutation.mutate({
-                                    command: "loanPayment.delete",
-                                    payload: { paymentId: p.id },
-                                    revs: [{ type: "loan_payment", id: p.id, revision: p.revision }],
-                                  })
-                                }
-                                className="text-[11px] text-rose-600 hover:underline"
-                              >
-                                Estornar pag.
-                              </button>
-                            ))}
+                            {inst.payments.map((p) =>
+                              p.anticipationId ? (
+                                <span
+                                  key={p.id}
+                                  className="text-[10px] text-slate-500"
+                                  title="Reverta a operação completa no histórico de antecipações"
+                                >
+                                  Via antecipação
+                                </span>
+                              ) : (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  onClick={() =>
+                                    commandMutation.mutate({
+                                      command: "loanPayment.delete",
+                                      payload: { paymentId: p.id },
+                                      revs: [{ type: "loan_payment", id: p.id, revision: p.revision }],
+                                    })
+                                  }
+                                  className="text-[11px] text-rose-600 hover:underline"
+                                >
+                                  Estornar pag.
+                                </button>
+                              ),
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -403,6 +440,155 @@ export function LoansPage() {
                   </tbody>
                 </table>
               </div>
+
+              {(loan.anticipations?.length ?? 0) > 0 && (
+                <div className="mt-4 border-t border-slate-100 pt-3 dark:border-slate-800">
+                  <h4 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    <History className="h-3.5 w-3.5" aria-hidden="true" />
+                    Histórico de antecipações ({loan.anticipations?.length ?? 0})
+                  </h4>
+                  <div className="space-y-2">
+                    {(loan.anticipations ?? []).map((ant) => (
+                      <div
+                        key={ant.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs dark:border-slate-800 dark:bg-slate-800/40"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                {formatDateBr(ant.date)} · {accMap.get(ant.accountId)?.name ?? "Conta"}
+                              </span>
+                              <Badge tone={ant.status === "ACTIVE" ? "info" : "neutral"}>
+                                {ant.status === "ACTIVE" ? "Ativa" : "Revertida"}
+                              </Badge>
+                            </div>
+                            <p className="mt-1 tabular-nums text-slate-600 dark:text-slate-300">
+                              Nominal: <strong>{formatCentsBrl(ant.nominalTotalCents, hideValues)}</strong> · Pago:{" "}
+                              <strong>{formatCentsBrl(ant.actualPayCents, hideValues)}</strong> · Desconto:{" "}
+                              <strong className="text-emerald-600 dark:text-emerald-400">
+                                {formatCentsBrl(ant.discountCents, hideValues)}
+                              </strong>
+                            </p>
+                            {ant.note && <p className="mt-0.5 text-slate-500">Obs.: {ant.note}</p>}
+                            {ant.status === "REVERSED" && (
+                              <p className="mt-0.5 text-amber-700 dark:text-amber-400">
+                                Revertida em {formatDateBr(ant.reversedAt)}
+                                {ant.reversalReason ? ` · Motivo: ${ant.reversalReason}` : ""}
+                              </p>
+                            )}
+                          </div>
+                          {ant.status === "ACTIVE" && (
+                            <div>
+                              {ant.canReverse ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReversingAnt({
+                                      loanId: loan.id,
+                                      loanRevision: loan.revision,
+                                      antId: ant.id,
+                                      antRevision: ant.revision,
+                                    });
+                                    setReverseReason("");
+                                  }}
+                                  className={btnDanger}
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Desfazer antecipação
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                                  {ant.reverseBlockedReason ?? "Reversão bloqueada."}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {ant.items.map((item) => (
+                            <span
+                              key={item.id}
+                              className="rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                            >
+                              #{item.sequence}/{loan.totalInstallmentCount} ({formatDateBr(item.dueDate)}): pago{" "}
+                              {formatCentsBrl(item.paidCents, hideValues)}
+                              {parseCentsBigInt(item.discountCents) > 0n
+                                ? `, desc. ${formatCentsBrl(item.discountCents, hideValues)}`
+                                : ""}
+                            </span>
+                          ))}
+                        </div>
+
+                        {reversingAnt?.antId === ant.id && (
+                          <div className="mt-3 space-y-2 rounded-xl border border-rose-200 bg-white p-3 dark:border-rose-900 dark:bg-slate-900">
+                            <p className="font-semibold text-rose-700 dark:text-rose-300">
+                              Confirmar reversão integral da antecipação
+                            </p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                              Todos os pagamentos, saídas de caixa e descontos vinculados a esta antecipação serão revertidos atomicamente, preservando o registro no histórico.
+                            </p>
+                            <div>
+                              <label htmlFor="ln-rev-reason" className={labelCls}>
+                                Motivo da reversão (opcional)
+                              </label>
+                              <input
+                                id="ln-rev-reason"
+                                value={reverseReason}
+                                onChange={(e) => setReverseReason(e.target.value)}
+                                className={inputCls}
+                                placeholder="Ex.: Lançamento incorreto"
+                              />
+                            </div>
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setReversingAnt(null)}
+                                className={btnSecondary}
+                              >
+                                Cancelar
+                              </button>
+                              <button
+                                type="button"
+                                disabled={commandMutation.isPending}
+                                onClick={() =>
+                                  commandMutation.mutate(
+                                    {
+                                      command: "loan.reverseAnticipation",
+                                      payload: {
+                                        anticipationId: reversingAnt.antId,
+                                        loanId: reversingAnt.loanId,
+                                        reason: reverseReason.trim() || null,
+                                      },
+                                      revs: [
+                                        {
+                                          type: "loan_installment_anticipation",
+                                          id: reversingAnt.antId,
+                                          revision: reversingAnt.antRevision,
+                                        },
+                                        {
+                                          type: "loan",
+                                          id: reversingAnt.loanId,
+                                          revision: reversingAnt.loanRevision,
+                                        },
+                                      ],
+                                    },
+                                    { onSuccess: () => setReversingAnt(null) },
+                                  )
+                                }
+                                className={btnDanger}
+                              >
+                                Confirmar reversão
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </article>
           ))}
         </div>
@@ -541,6 +727,18 @@ export function LoansPage() {
           </div>
         </form>
       </Modal>
+      {/* Partial Loan Anticipation Modal */}
+      <LoanAnticipationModal
+        open={Boolean(anticipateLoanId)}
+        loan={loans.find((l) => l.id === anticipateLoanId) ?? null}
+        activeAccounts={activeAccounts}
+        hideValues={hideValues}
+        isPending={commandMutation.isPending}
+        onClose={() => setAnticipateLoanId(null)}
+        onExecuteCommand={({ command, payload, revs, operationId, onSuccess }) =>
+          commandMutation.mutate({ command, payload, revs, operationId }, { onSuccess })
+        }
+      />
     </div>
   );
 }
