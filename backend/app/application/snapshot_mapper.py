@@ -367,6 +367,7 @@ def load_consistent_snapshot(db: Session) -> FinanceSnapshot:
                 created_at=ensure_utc(r.created_at),
                 updated_at=ensure_utc(r.updated_at),
                 anticipation_id=r.anticipation_id,
+                settlement_group_id=r.settlement_group_id,
             )
             for r in db.scalars(select(LoanPaymentRecord)).all()
         ),
@@ -381,6 +382,7 @@ def load_consistent_snapshot(db: Session) -> FinanceSnapshot:
                 created_at=ensure_utc(r.created_at),
                 updated_at=ensure_utc(r.updated_at),
                 anticipation_id=r.anticipation_id,
+                settlement_group_id=r.settlement_group_id,
             )
             for r in db.scalars(select(LoanAdjustmentRecord)).all()
         ),
@@ -738,6 +740,7 @@ def serialize_entity(entity_type: str, rec: Any) -> dict[str, Any]:
             "installmentId": rec.installment_id,
             "accountId": rec.account_id,
             "anticipationId": rec.anticipation_id,
+            "settlementGroupId": rec.settlement_group_id,
             "amountCents": str(rec.amount_cents),
             "date": rec.date.isoformat(),
             "time": fmt_time(rec.time),
@@ -752,6 +755,7 @@ def serialize_entity(entity_type: str, rec: Any) -> dict[str, Any]:
             "loanId": rec.loan_id,
             "installmentId": rec.installment_id,
             "anticipationId": rec.anticipation_id,
+            "settlementGroupId": rec.settlement_group_id,
             "reductionCents": str(rec.reduction_cents),
             "date": rec.date.isoformat(),
             "reason": rec.reason,
@@ -1189,6 +1193,7 @@ def sync_snapshot_dict_to_domain(payload: dict[str, Any]) -> FinanceSnapshot:
                 created_at=parse_utc(x["createdAt"]),
                 updated_at=parse_utc(x["updatedAt"]),
                 anticipation_id=x.get("anticipationId"),
+                settlement_group_id=x.get("settlementGroupId"),
             )
             for x in payload.get("loanPayments", [])
         ),
@@ -1203,6 +1208,7 @@ def sync_snapshot_dict_to_domain(payload: dict[str, Any]) -> FinanceSnapshot:
                 created_at=parse_utc(x["createdAt"]),
                 updated_at=parse_utc(x["updatedAt"]),
                 anticipation_id=x.get("anticipationId"),
+                settlement_group_id=x.get("settlementGroupId"),
             )
             for x in payload.get("loanAdjustments", [])
         ),
@@ -1721,6 +1727,7 @@ def replace_financial_tables_in_transaction(db: Session, snapshot: FinanceSnapsh
                 installment_id=lp.installment_id,
                 account_id=lp.account_id,
                 anticipation_id=lp.anticipation_id,
+                settlement_group_id=lp.settlement_group_id,
                 amount_cents=lp.amount_cents,
                 date=lp.date,
                 time=lp.time,
@@ -1740,6 +1747,7 @@ def replace_financial_tables_in_transaction(db: Session, snapshot: FinanceSnapsh
                 loan_id=la.loan_id,
                 installment_id=la.installment_id,
                 anticipation_id=la.anticipation_id,
+                settlement_group_id=la.settlement_group_id,
                 reduction_cents=la.reduction_cents,
                 date=la.date,
                 reason=la.reason,

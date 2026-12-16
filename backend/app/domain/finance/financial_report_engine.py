@@ -8,6 +8,7 @@ from enum import StrEnum
 from app.domain.dates import DateRange, YearMonth
 from app.domain.enums import (
     CategoryType,
+    CreditAdjustmentKind,
     FinancialMode,
     InvoiceStatus,
     OccurrenceStatus,
@@ -59,6 +60,8 @@ class CategoryBreakdownItem:
     item_count: int
     gross_cents: int
     refund_cents: int
+    anticipation_discount_cents: int = 0
+    other_debt_reduction_cents: int = 0
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,8 @@ class PeriodFinancialReport:
     total_debt_remaining_cents: int
     gross_expense_cents: int
     refunds_cents: int
+    anticipation_discounts_cents: int = 0
+    other_debt_reductions_cents: int = 0
 
 
 @dataclass(frozen=True)
@@ -132,6 +137,8 @@ class CalendarMonthSummary:
 class _CategoryAccumulator:
     gross_cents: int = 0
     refund_cents: int = 0
+    anticipation_discount_cents: int = 0
+    other_debt_reduction_cents: int = 0
     item_count: int = 0
 
 
@@ -182,6 +189,8 @@ class FinancialReportEngine:
         expense_buckets: dict[str, _CategoryAccumulator] = {}
         gross_expense_cents = 0
         refunds_cents = 0
+        anticipation_discounts_cents = 0
+        other_debt_reductions_cents = 0
         realized_expense_cents = 0
         pending_expense_cents = 0
 
@@ -217,16 +226,19 @@ class FinancialReportEngine:
                     if flt.category_id is not None and item.purchase.category_id != flt.category_id:
                         continue
                     gross = item.installment.amount_cents
-                    adj = item.adjusted_cents
-                    if gross <= 0 and adj <= 0:
+                    ref = item.refund_cents
+                    disc = item.anticipation_discount_cents
+                    if gross <= 0 and ref <= 0 and disc <= 0:
                         continue
                     acc = expense_buckets.setdefault(item.purchase.category_id, _CategoryAccumulator())
                     acc.gross_cents += gross
-                    acc.refund_cents += adj
+                    acc.refund_cents += ref
+                    acc.anticipation_discount_cents += disc
                     if item.net_amount_cents > 0:
                         acc.item_count += 1
                     gross_expense_cents += gross
-                    refunds_cents += adj
+                    refunds_cents += ref
+                    anticipation_discounts_cents += disc
                     realized_expense_cents += item.total_paid_cents
                     pending_expense_cents += item.remaining_cents
 
@@ -239,16 +251,19 @@ class FinancialReportEngine:
                         if not flt.date_range.contains(inst.installment.due_date):
                             continue
                         gross = inst.installment.amount_cents
-                        red = inst.adjusted_reduction_cents
-                        if gross <= 0 and red <= 0:
+                        ant_disc = inst.anticipation_discount_cents
+                        other_red = inst.other_reduction_cents
+                        if gross <= 0 and ant_disc <= 0 and other_red <= 0:
                             continue
                         acc = expense_buckets.setdefault(DEBT_SERVICE_CATEGORY_ID, _CategoryAccumulator())
                         acc.gross_cents += gross
-                        acc.refund_cents += red
+                        acc.anticipation_discount_cents += ant_disc
+                        acc.other_debt_reduction_cents += other_red
                         if inst.net_amount_cents > 0:
                             acc.item_count += 1
                         gross_expense_cents += gross
-                        refunds_cents += red
+                        anticipation_discounts_cents += ant_disc
+                        other_debt_reductions_cents += other_red
                         realized_expense_cents += inst.total_paid_cents
                         pending_expense_cents += inst.remaining_cents
 
@@ -350,8 +365,6 @@ class FinancialReportEngine:
                 realized_expense_cents += purchase.total_cents
 
             for adj in snapshot.credit_adjustments:
-                if not flt.date_range.contains(adj.date):
-                    continue
                 purchase = purchases_by_id.get(adj.purchase_id)
                 if purchase is None:
                     continue
@@ -362,12 +375,28 @@ class FinancialReportEngine:
                     continue
                 if flt.category_id is not None and purchase.category_id != flt.category_id:
                     continue
-                acc = expense_buckets.setdefault(purchase.category_id, _CategoryAccumulator())
-                acc.refund_cents += adj.amount_cents
-                refunds_cents += adj.amount_cents
-                realized_expense_cents -= adj.amount_cents
+                if adj.kind == CreditAdjustmentKind.ANTICIPATION_DISCOUNT:
+                    # Anticipation discounts reduce the net acquisition cost in the original purchase's period
+                    # while respecting historical as_of_date queries.
+                    if adj.date > as_of_date:
+                        continue
+                    if not flt.date_range.contains(purchase.date):
+                        continue
+                    acc = expense_buckets.setdefault(purchase.category_id, _CategoryAccumulator())
+                    acc.anticipation_discount_cents += adj.amount_cents
+                    anticipation_discounts_cents += adj.amount_cents
+                    realized_expense_cents -= adj.amount_cents
+                else:
+                    if not flt.date_range.contains(adj.date):
+                        continue
+                    acc = expense_buckets.setdefault(purchase.category_id, _CategoryAccumulator())
+                    acc.refund_cents += adj.amount_cents
+                    refunds_cents += adj.amount_cents
+                    realized_expense_cents -= adj.amount_cents
 
-        total_expense_cents = gross_expense_cents - refunds_cents
+        total_expense_cents = (
+            gross_expense_cents - refunds_cents - anticipation_discounts_cents - other_debt_reductions_cents
+        )
         expense_breakdown = FinancialReportEngine._build_breakdown(expense_buckets, categories_by_id)
         income_breakdown = FinancialReportEngine._build_breakdown(income_buckets, categories_by_id)
 
@@ -389,6 +418,8 @@ class FinancialReportEngine:
             total_debt_remaining_cents=total_card_debt + total_loan_debt,
             gross_expense_cents=gross_expense_cents,
             refunds_cents=refunds_cents,
+            anticipation_discounts_cents=anticipation_discounts_cents,
+            other_debt_reductions_cents=other_debt_reductions_cents,
         )
 
     @staticmethod
@@ -396,12 +427,27 @@ class FinancialReportEngine:
         buckets: dict[str, _CategoryAccumulator],
         categories_by_id: dict[str, Category],
     ) -> list[CategoryBreakdownItem]:
-        active = {cid: acc for cid, acc in buckets.items() if acc.gross_cents > 0 or acc.refund_cents > 0}
-        positive_pool = sum(max(0, acc.gross_cents - acc.refund_cents) for acc in active.values())
+        active = {
+            cid: acc
+            for cid, acc in buckets.items()
+            if acc.gross_cents > 0
+            or acc.refund_cents > 0
+            or acc.anticipation_discount_cents > 0
+            or acc.other_debt_reduction_cents > 0
+        }
+        positive_pool = sum(
+            max(
+                0,
+                acc.gross_cents - acc.refund_cents - acc.anticipation_discount_cents - acc.other_debt_reduction_cents,
+            )
+            for acc in active.values()
+        )
 
         items: list[CategoryBreakdownItem] = []
         for cat_id, acc in active.items():
-            net_cents = acc.gross_cents - acc.refund_cents
+            net_cents = (
+                acc.gross_cents - acc.refund_cents - acc.anticipation_discount_cents - acc.other_debt_reduction_cents
+            )
             cat = categories_by_id.get(cat_id)
             if cat_id == DEBT_SERVICE_CATEGORY_ID:
                 name = DEBT_SERVICE_CATEGORY_NAME
@@ -424,6 +470,8 @@ class FinancialReportEngine:
                     item_count=acc.item_count,
                     gross_cents=acc.gross_cents,
                     refund_cents=acc.refund_cents,
+                    anticipation_discount_cents=acc.anticipation_discount_cents,
+                    other_debt_reduction_cents=acc.other_debt_reduction_cents,
                 )
             )
         return sorted(items, key=lambda x: (-x.total_cents, x.category_name))
@@ -585,8 +633,6 @@ class FinancialReportEngine:
                 real_exp[purchase.date] += purchase.total_cents
                 counts[purchase.date] += 1
             for adj in snapshot.credit_adjustments:
-                if not month_range.contains(adj.date):
-                    continue
                 purchase = purchases_by_id.get(adj.purchase_id)
                 if purchase is None:
                     continue
@@ -598,8 +644,16 @@ class FinancialReportEngine:
                     continue
                 if category_id is not None and purchase.category_id != category_id:
                     continue
-                real_exp[adj.date] -= adj.amount_cents
-                counts[adj.date] += 1
+                if adj.kind == CreditAdjustmentKind.ANTICIPATION_DISCOUNT:
+                    if adj.date > as_of_date or not month_range.contains(purchase.date):
+                        continue
+                    real_exp[purchase.date] -= adj.amount_cents
+                    counts[purchase.date] += 1
+                else:
+                    if not month_range.contains(adj.date):
+                        continue
+                    real_exp[adj.date] -= adj.amount_cents
+                    counts[adj.date] += 1
         else:
             for inv in CreditCardEngine.build_invoice_summaries(snapshot, as_of_date):
                 due = inv.invoice.due_date

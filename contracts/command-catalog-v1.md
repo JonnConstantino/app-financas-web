@@ -387,39 +387,52 @@ Usada tanto para distribuir `discountCents` nas parcelas antecipadas de cartão 
 - No cartão (`creditPurchase.reverseAnticipation`): emite tombstones apenas para os `credit_adjustment` gerados por aquela antecipação (`anticipationId == id`) e upserts das `credit_installment` restauradas para `fromInvoiceId`.
 - No empréstimo (`loan.reverseAnticipation`): emite tombstones apenas para os `loan_payment`, `transaction` e `loan_adjustment` gerados por aquela antecipação (`anticipationId == id`).
 
-#### Compatibilidade com clientes Android legados
+#### Regras pós-auditoria e compatibilidade com clientes Android legados
 
 - Mantém `protocolVersion = 1`, `schemaVersion = 1`, `commandVersion = 1` e `GET /api/v1/health` inalterado.
-- Clientes que ainda não implementam as novas capacidades:
-  - Recebem os efeitos financeiros em `credit_installment` (novo `invoiceId`), `credit_adjustment`, `loan_payment`, `transaction` e `loan_adjustment`, preservando consistência de faturas, limite e saldo devedor.
-  - São protegidos contra sobrescrita silenciosa: `creditPurchase.update` estrutural ou de valor em parcela antecipada, `creditPurchase.delete`, `loanPayment.delete` individual de pagamento agrupado e `loanInstallment.update` em parcela antecipada retornam conflito explícito (`PURCHASE_HAS_ACTIVE_ANTICIPATION`, `INSTALLMENT_ANTICIPATED_LOCKED`, `PAYMENT_BELONGS_TO_ANTICIPATION`, `INSTALLMENT_BELONGS_TO_ANTICIPATION`) com `currentStates`.
+- **Negociação e bloqueio explícito (`CLIENT_UPGRADE_REQUIRED`):**
+  - `POST /api/v1/devices/pair`, `POST /api/v1/sync/bootstrap`, `POST /api/v1/sync/push` e o cabeçalho `X-Client-Capabilities` permitem que o cliente informe suas capacidades suportadas (`Device.capabilities_json`).
+  - `GET /api/v1/sync/status` retorna `requiredCapabilities` dinâmico conforme o conjunto de dados persistido (`credit_purchase.installment_anticipation.v1`, `loan.partial_anticipation.v1`).
+  - Se o dataset ou página de `GET /api/v1/sync/pull` contiver entidades de antecipação (ou `settlementGroupId`), e o dispositivo autenticado não declarar a capability requerida, o servidor rejeita explicitamente com **HTTP `409 CLIENT_UPGRADE_REQUIRED`** **sem avançar `device.last_cursor`** e sem entregar entidades parciais/desconhecidas.
+- **Identificação causal de quitação integral (`settlementGroupId`):** `loan.settleEarly` aceita/preenche `settlementGroupId` compartilhado em `loan_payment` e `loan_adjustment` (também presente em sync/backup), permitindo validar `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY` offline no Android mesmo após outros pagamentos individuais normais.
+- **Reconciliação de timeout na Web (`GET /api/v1/commands/{operationId}`):** permite consultar `status` persistido (`applied` / `conflict` / `rejected` / `404 OPERATION_NOT_FOUND`) preservando envelope imutável antes de reenviar exatamente o mesmo `operationId` e payload.
+- **Proteções contra mutação/exclusão em entidades antecipadas:**
+  - Cartão arquivado bloqueado em antecipação (`CARD_ARCHIVED`) e reversão (`ANTICIPATION_REVERSAL_BLOCKED_CARD_ARCHIVED`).
+  - Parcela fechada em ciclo ainda não instanciado avalia `effectiveClosingDate = existingTargetInvoice.closingDate ?? computeCycleWindow(targetCycle, card.closingDay, card.dueDay).closingDate`.
+  - Reversão de cartão simula canonicamente `CreditCardEngine._allocate_adjustments_to_invoice_installments` pós-reversão para impedir estornos órfãos sobre parcelas pagas historicamente (`ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS`).
+  - Exclusão de pagamento individual prévio em parcela vinculada a antecipação ativa bloqueada (`PAYMENT_BELONGS_TO_ANTICIPATION`); nova antecipação sobre parcela já pertencente a antecipação `ACTIVE` bloqueada com `409 INSTALLMENT_ALREADY_ANTICIPATED`.
+  - Ordem de validação em `loan.delete`: `LOAN_HAS_ACTIVE_ANTICIPATION` é avaliado antes de `LOAN_HAS_PAYMENTS`.
 
 #### Códigos de Erro Normativos (Antecipação Cartão e Empréstimo)
 
 | Código | Status Sync / HTTP Web | Motivo |
 |---|---|---|
+| `CLIENT_UPGRADE_REQUIRED` | `409` (sync) | Dispositivo legado sem capability requerida tentando `bootstrap`, `push` ou `pull` com antecipações. |
+| `CARD_ARCHIVED` | `rejected` / `422` | Cartão arquivado não permite antecipar parcelas. |
+| `ANTICIPATION_REVERSAL_BLOCKED_CARD_ARCHIVED` | `conflict` / `409` | Cartão arquivado não permite desfazer antecipação enquanto permanecer arquivado. |
 | `EMPTY_INSTALLMENT_SELECTION` | `rejected` / `422` | `installmentIds` vazio ou ausente. |
 | `DUPLICATE_INSTALLMENT_SELECTION` | `rejected` / `422` | `installmentIds` contém UUID repetido. |
 | `INSTALLMENT_ALREADY_PAID` | `rejected` / `422` | Parcela selecionada já está quitada. |
 | `INSTALLMENT_PARTIALLY_PAID` | `rejected` / `422` | Parcela de cartão parcialmente paga não pode ser antecipada. |
 | `INSTALLMENT_HAS_ADJUSTMENTS` | `rejected` / `422` | Parcela de cartão já possui estorno/ajuste vinculado. |
-| `INSTALLMENT_ALREADY_ANTICIPATED` | `conflict` / `409` | Parcela de cartão já está em uma antecipação ativa. |
+| `INSTALLMENT_ALREADY_ANTICIPATED` | `conflict` / `409` | Parcela (de cartão ou empréstimo) já pertence a uma antecipação `ACTIVE`. |
 | `SOURCE_INVOICE_HAS_PAYMENTS` | `rejected` / `422` | Fatura de origem possui pagamento registrado. |
 | `INVALID_TARGET_CYCLE` | `rejected` / `422` | `targetCycle` é igual ou posterior à fatura de origem de alguma parcela selecionada. |
 | `TARGET_INVOICE_BEFORE_PURCHASE` | `rejected` / `422` | Fatura de destino fechou antes da data da compra. |
 | `TARGET_INVOICE_ALREADY_PAID` | `rejected` / `422` | Fatura de destino já está integralmente quitada. |
 | `TARGET_INVOICE_HAS_PAYMENTS` | `rejected` / `422` | Fatura de destino possui pagamentos registrados que seriam comprometidos. |
 | `CONFIRMATION_REQUIRED_CLOSED_INVOICE` | `rejected` / `422` | Operação envolve fatura fechada sem `confirmClosedInvoiceAdjustment: true`. |
-| `INVALID_DISCOUNT` | `rejected` / `422` | Desconto negativo ou maior que o valor nominal antecipado (ou `actualPayCents > nominalTotalCents`). |
+| `INVALID_DISCOUNT` | `rejected` / `422` | Desconto negativo/maior que o nominal ou `actualPayCents` fora de `[1, nominalTotalCents]`. |
 | `INSTALLMENT_PURCHASE_MISMATCH` / `INSTALLMENT_LOAN_MISMATCH` | `rejected` / `422` | Parcela não pertence à compra ou empréstimo informado. |
 | `ANTICIPATION_NOT_FOUND` | `rejected` / `422` | Antecipação não encontrada. |
 | `ANTICIPATION_ALREADY_REVERSED` | `conflict` / `409` | Antecipação já foi revertida anteriormente. |
 | `ANTICIPATION_REVERSAL_BLOCKED_TARGET_INVOICE_PAID` | `conflict` / `409` | Fatura de destino já possui pagamentos registrados. |
 | `ANTICIPATION_REVERSAL_BLOCKED_ORIGIN_INVOICE_PAID` | `conflict` / `409` | Fatura de origem já possui pagamento ou foi quitada. |
-| `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS` | `conflict` / `409` | Estornos/ajustes posteriores incompatíveis na fatura de destino. |
+| `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS` | `conflict` / `409` | Estornos/ajustes posteriores incompatíveis na fatura de destino após simulação canônica. |
 | `ANTICIPATION_REVERSAL_BLOCKED_ACCOUNT_ARCHIVED` | `conflict` / `409` | Conta pagadora do empréstimo está arquivada. |
-| `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY` | `conflict` / `409` | Parcela de empréstimo recebeu pagamento/ajuste posterior à antecipação. |
+| `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY` | `conflict` / `409` | Empréstimo recebeu `loan.settleEarly` ou pagamento/ajuste posterior incompatível na(s) parcela(s). |
 | `PURCHASE_HAS_ACTIVE_ANTICIPATION` | `conflict` / `409` | Compra possui antecipação ativa (bloqueia alteração estrutural ou exclusão). |
+| `LOAN_HAS_ACTIVE_ANTICIPATION` | `conflict` / `409` | Empréstimo possui antecipação ativa (avaliado antes de `LOAN_HAS_PAYMENTS` em `loan.delete`). |
 | `INSTALLMENT_ANTICIPATED_LOCKED` | `conflict` / `409` | Parcela vinculada a antecipação ativa não pode ter valor editado diretamente. |
-| `PAYMENT_BELONGS_TO_ANTICIPATION` | `conflict` / `409` | Pagamento de empréstimo pertence a uma antecipação agrupada; reverta via `loan.reverseAnticipation`. |
+| `PAYMENT_BELONGS_TO_ANTICIPATION` | `conflict` / `409` | Pagamento de empréstimo pertence a uma antecipação agrupada ou à mesma parcela; reverta via `loan.reverseAnticipation`. |
 | `INSTALLMENT_BELONGS_TO_ANTICIPATION` | `conflict` / `409` | Parcela de empréstimo vinculada a antecipação ativa não pode ser editada individualmente. |

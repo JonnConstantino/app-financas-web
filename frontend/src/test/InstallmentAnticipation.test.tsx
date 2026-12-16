@@ -1,12 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { UiPreferencesProvider } from "../components/UiPreferencesContext";
 import { CreditCardsPage } from "../features/cards/CreditCardsPage";
+import { DashboardPage } from "../features/dashboard/DashboardPage";
 import { LoansPage } from "../features/loans/LoansPage";
+import { ReportsPage } from "../features/reports/ReportsPage";
 
 function wrap(ui: React.ReactElement) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -268,10 +270,16 @@ describe("Antecipação de parcelas — Cartões e Empréstimos (UI)", () => {
     })),
   };
 
-  let capturedCommands: Array<{ command: string; payload: Record<string, unknown> }> = [];
+  let capturedCommands: Array<{
+    operationId: string;
+    command: string;
+    expectedRevisions: Array<{ type: string; id: string; revision: string }>;
+    payload: Record<string, unknown>;
+  }> = [];
 
   beforeEach(() => {
     capturedCommands = [];
+    window.sessionStorage.clear();
     vi.restoreAllMocks();
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -282,10 +290,15 @@ describe("Antecipação de parcelas — Cartões e Empréstimos (UI)", () => {
       if (url.includes("/api/v1/credit-purchases")) return mockJson({ items: [mandatoryPurchase] });
       if (url.includes("/api/v1/loans")) return mockJson({ items: [mandatoryLoan] });
       if (url.includes("/api/v1/commands") && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { command: string; payload: Record<string, unknown> };
+        const body = JSON.parse(String(init.body)) as {
+          operationId: string;
+          command: string;
+          expectedRevisions: Array<{ type: string; id: string; revision: string }>;
+          payload: Record<string, unknown>;
+        };
         capturedCommands.push(body);
         return mockJson({
-          operationId: "op-1",
+          operationId: body.operationId,
           status: "applied",
           duplicate: false,
           commitCursor: "99",
@@ -391,5 +404,412 @@ describe("Antecipação de parcelas — Cartões e Empréstimos (UI)", () => {
     });
     expect(capturedCommands[1]!.command).toBe("loan.reverseAnticipation");
     expect(capturedCommands[1]!.payload.anticipationId).toBe("lant-1");
+  });
+
+  it("AUD-ANT-001/CROSS-001/002: trata rejeição 422 no modal e gera novo operationId após correção", async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/v1/accounts")) return mockJson({ items: [baseAccount] });
+      if (url.includes("/api/v1/categories")) return mockJson({ items: [baseCategory] });
+      if (url.includes("/api/v1/credit-cards")) return mockJson({ items: [baseCard] });
+      if (url.includes("/api/v1/invoices")) return mockJson({ items: mandatoryInvoices });
+      if (url.includes("/api/v1/credit-purchases")) return mockJson({ items: [mandatoryPurchase] });
+      if (url.endsWith("/api/v1/commands") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as {
+          operationId: string;
+          command: string;
+          expectedRevisions: Array<{ type: string; id: string; revision: string }>;
+          payload: Record<string, unknown>;
+        };
+        capturedCommands.push(body);
+        attempt += 1;
+        if (attempt === 1) {
+          return mockJson(
+            {
+              code: "INVALID_DISCOUNT",
+              message: "Desconto rejeitado pelo backend.",
+              details: null,
+              requestId: "req-422",
+            },
+            422,
+          );
+        }
+        return mockJson({
+          operationId: body.operationId,
+          status: "applied",
+          duplicate: false,
+          commitCursor: "101",
+          changes: [],
+          error: null,
+          currentStates: [],
+        });
+      }
+      return mockJson({});
+    });
+
+    wrap(<CreditCardsPage />);
+    await user.click(await screen.findByRole("button", { name: /Antecipar parcelas de TV 4K/i }));
+    await user.click(await screen.findByRole("button", { name: /Confirmar antecipação/i }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Desconto rejeitado pelo backend.");
+
+    // Fix note & resubmit -> gets a fresh operationId and succeeds
+    const noteInput = screen.getByLabelText(/Observação \(opcional\)/i);
+    await user.type(noteInput, "Corrigido");
+    await user.click(screen.getByRole("button", { name: /Confirmar antecipação/i }));
+
+    await waitFor(() => {
+      expect(capturedCommands).toHaveLength(2);
+    });
+    expect(capturedCommands[0]!.operationId).not.toBe(capturedCommands[1]!.operationId);
+  });
+
+  it("AUD-ANT-001/CROSS-001/002: preserva envelope imutável em HTTP 500/fechamento, reconcilia via GET 404 com mesmo targetInvoiceCandidateId e recupera lost-ACK", async () => {
+    const user = userEvent.setup();
+    // Make ALL invoices unpersisted so targetCycle "2027-02" has invoice=null and targetInvoiceCandidateId is generated!
+    const sparseInvoices: typeof mandatoryInvoices = [];
+    const twoThousandFuturePurchase = {
+      ...mandatoryPurchase,
+      firstCycle: "2027-02",
+      installments: mandatoryPurchase.installments.map((it, i) => ({
+        ...it,
+        invoiceCycle: `2027-${String(i + 2).padStart(2, "0")}`,
+      })),
+    };
+    let postAttempt = 0;
+    let getOpCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/v1/accounts")) return mockJson({ items: [baseAccount] });
+      if (url.includes("/api/v1/categories")) return mockJson({ items: [baseCategory] });
+      if (url.includes("/api/v1/credit-cards")) return mockJson({ items: [baseCard] });
+      if (url.includes("/api/v1/invoices")) return mockJson({ items: sparseInvoices });
+      if (url.includes("/api/v1/credit-purchases")) return mockJson({ items: [twoThousandFuturePurchase] });
+      if (url.endsWith("/api/v1/commands") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as {
+          operationId: string;
+          command: string;
+          expectedRevisions: Array<{ type: string; id: string; revision: string }>;
+          payload: Record<string, unknown>;
+        };
+        capturedCommands.push(body);
+        postAttempt += 1;
+        if (postAttempt === 1) {
+          return mockJson({ code: "INTERNAL_ERROR", message: "Timeout gateway", requestId: "req-500" }, 500);
+        }
+        return mockJson({
+          operationId: body.operationId,
+          status: "applied",
+          duplicate: false,
+          commitCursor: "102",
+          changes: [],
+          error: null,
+          currentStates: [],
+        });
+      }
+      if (url.includes("/api/v1/commands/") && (!init?.method || init.method === "GET")) {
+        getOpCalls += 1;
+        return mockJson({ code: "OPERATION_NOT_FOUND", message: "Não encontrada", requestId: "req-404" }, 404);
+      }
+      return mockJson({});
+    });
+
+    wrap(<CreditCardsPage />);
+    await user.click(await screen.findByRole("button", { name: /Antecipar parcelas de TV 4K/i }));
+    await user.click(await screen.findByRole("button", { name: /Confirmar antecipação/i }));
+
+    // Entered unknown_outcome -> form fields locked & recovery alert visible inside modal
+    expect(await screen.findByRole("button", { name: /Verificar status \/ Reenviar mesma operação/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/Desconto concedido/i)).toBeDisabled();
+
+    // Close and reopen modal -> unknown_outcome and exact frozen envelope MUST persist!
+    await user.click(screen.getByRole("button", { name: /^Cancelar$/i }));
+    await user.click(await screen.findByRole("button", { name: /Antecipar parcelas de TV 4K/i }));
+    const verifyBtn = await screen.findByRole("button", { name: /Verificar status \/ Reenviar mesma operação/i });
+    await user.click(verifyBtn);
+
+    await waitFor(() => {
+      expect(getOpCalls).toBe(1);
+      expect(capturedCommands).toHaveLength(2);
+    });
+    expect(capturedCommands[1]!.operationId).toBe(capturedCommands[0]!.operationId);
+    expect(capturedCommands[1]!.payload.id).toBe(capturedCommands[0]!.payload.id);
+    expect(capturedCommands[1]!.payload.targetInvoiceCandidateId).toBeTruthy();
+    expect(capturedCommands[1]!.payload.targetInvoiceCandidateId).toBe(
+      capturedCommands[0]!.payload.targetInvoiceCandidateId,
+    );
+    expect(capturedCommands[1]!.expectedRevisions).toEqual(capturedCommands[0]!.expectedRevisions);
+  });
+
+  it("CROSS-002: recupera resposta perdida após sucesso via GET /commands/{operationId} sem reenviar POST nem conflito 409", async () => {
+    const user = userEvent.setup();
+    let revNum = "1";
+    let loanCalls = 0;
+
+    // 1) Lost-ACK on Loan anticipation: network error on POST, GET returns applied -> zero duplicate POST
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/v1/accounts")) return mockJson({ items: [baseAccount] });
+      if (url.includes("/api/v1/loans")) {
+        loanCalls += 1;
+        return mockJson({ items: [{ ...mandatoryLoan, revision: revNum }] });
+      }
+      if (url.endsWith("/api/v1/commands") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as {
+          operationId: string;
+          command: string;
+          expectedRevisions: Array<{ type: string; id: string; revision: string }>;
+          payload: Record<string, unknown>;
+        };
+        capturedCommands.push(body);
+        throw new TypeError("Failed to fetch");
+      }
+      if (url.includes("/api/v1/commands/") && (!init?.method || init.method === "GET")) {
+        return mockJson({
+          operationId: capturedCommands[0]!.operationId,
+          status: "applied",
+          duplicate: false,
+          commitCursor: "105",
+          changes: [],
+          error: null,
+          currentStates: [],
+        });
+      }
+      return mockJson({});
+    });
+
+    wrap(<LoansPage />);
+    await user.click(await screen.findByRole("button", { name: /Antecipar parcelas/i }));
+    await user.click(await screen.findByRole("button", { name: /Confirmar antecipação/i }));
+
+    const retryBtn = await screen.findByRole("button", { name: /Verificar status \/ Reenviar mesma operação/i });
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(loanCalls).toBeGreaterThanOrEqual(2);
+    });
+    expect(capturedCommands).toHaveLength(1);
+    expect(revNum).toBe("1");
+  });
+
+  it("CROSS-002: trata conflito 409 REVISION_CONFLICT recarregando revisões para nova confirmação", async () => {
+    const user = userEvent.setup();
+    let currentRev = "1";
+    let attempt = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/v1/accounts")) return mockJson({ items: [baseAccount] });
+      if (url.includes("/api/v1/loans")) return mockJson({ items: [{ ...mandatoryLoan, revision: currentRev }] });
+      if (url.endsWith("/api/v1/commands") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as {
+          operationId: string;
+          command: string;
+          expectedRevisions: Array<{ type: string; id: string; revision: string }>;
+          payload: Record<string, unknown>;
+        };
+        capturedCommands.push(body);
+        attempt += 1;
+        if (attempt === 1) {
+          currentRev = "2";
+          return mockJson(
+            {
+              code: "REVISION_CONFLICT",
+              message: "Conflito de revisão no empréstimo.",
+              details: null,
+              requestId: "req-409",
+            },
+            409,
+          );
+        }
+        return mockJson({
+          operationId: body.operationId,
+          status: "applied",
+          duplicate: false,
+          commitCursor: "110",
+          changes: [],
+          error: null,
+          currentStates: [],
+        });
+      }
+      return mockJson({});
+    });
+
+    wrap(<LoansPage />);
+    await user.click(await screen.findByRole("button", { name: /Antecipar parcelas/i }));
+    await user.click(await screen.findByRole("button", { name: /Confirmar antecipação/i }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Conflito de revisão");
+
+    // Reconfirm uses refreshed revision "2" and new operationId
+    await waitFor(async () => {
+      // Wait for refetched loan revision "2" before resubmitting
+      expect(currentRev).toBe("2");
+    });
+    await user.click(screen.getByRole("button", { name: /Confirmar antecipação/i }));
+    await waitFor(() => {
+      expect(capturedCommands).toHaveLength(2);
+    });
+    expect(capturedCommands[0]!.expectedRevisions.find((r) => r.type === "loan")?.revision).toBe("1");
+    expect(capturedCommands[1]!.expectedRevisions.find((r) => r.type === "loan")?.revision).toBe("2");
+    expect(capturedCommands[1]!.operationId).not.toBe(capturedCommands[0]!.operationId);
+  });
+
+  it("AUD-ANT-003/004/006/009/010 e relatórios canônicos na UI: cartão arquivado, desconto 100% Quitada, estorno separado", async () => {
+    const user = userEvent.setup();
+    const archivedCard = { ...baseCard, archived: true };
+    const loanWithPriorPayAnticipated = {
+      ...mandatoryLoan,
+      installments: mandatoryLoan.installments.map((inst, idx) =>
+        idx === 0
+          ? {
+              ...inst,
+              isAnticipated: true,
+              payments: [
+                {
+                  id: "lpay-prior-partial",
+                  revision: "1",
+                  accountId: "acc-1",
+                  amountCents: "10000",
+                  date: "2026-12-09",
+                  note: "Parcial anterior",
+                  anticipationId: null,
+                },
+              ],
+            }
+          : inst,
+      ),
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/v1/accounts")) return mockJson({ items: [baseAccount] });
+      if (url.includes("/api/v1/categories")) return mockJson({ items: [baseCategory] });
+      if (url.includes("/api/v1/credit-cards")) return mockJson({ items: [archivedCard] });
+      if (url.includes("/api/v1/invoices")) return mockJson({ items: mandatoryInvoices });
+      if (url.includes("/api/v1/credit-purchases")) return mockJson({ items: [mandatoryPurchase] });
+      if (url.includes("/api/v1/loans")) return mockJson({ items: [loanWithPriorPayAnticipated] });
+      if (url.includes("/api/v1/conflicts")) return mockJson({ items: [] });
+      if (url.includes("/api/v1/reminders")) return mockJson({ asOfDate: "2026-12-10", items: [] });
+      if (url.includes("/api/v1/dashboard")) {
+        return mockJson({
+          asOfDate: "2026-12-10",
+          currentCursor: "10",
+          period: { preset: "THIS_MONTH", mode: "PURCHASES", startDate: "2026-11-01", endDate: "2026-11-30" },
+          balances: { totalBalanceCents: "500000", totalReservedCents: "0", totalFreeBalanceCents: "500000", accounts: [] },
+          report: {
+            mode: "PURCHASES",
+            startDate: "2026-11-01",
+            endDate: "2026-11-30",
+            incomeCents: "0",
+            grossExpenseCents: "60000",
+            refundsCents: "500",
+            anticipationDiscountsCents: "2000",
+            otherDebtReductionsCents: "0",
+            expenseCents: "57500",
+            realizedExpenseCents: "57500",
+            pendingExpenseCents: "0",
+            loanDisbursementCents: "0",
+            resultCents: "-57500",
+            totalCreditCardDebtCents: "57500",
+            totalLoanDebtCents: "0",
+            totalDebtRemainingCents: "57500",
+            expenseBreakdown: [],
+            incomeBreakdown: [],
+          },
+          comparison: {
+            previousStartDate: "2026-10-01",
+            previousEndDate: "2026-10-31",
+            incomeDeltaCents: "0",
+            expenseDeltaCents: "0",
+            incomeDeltaPct: null,
+            expenseDeltaPct: null,
+          },
+          upcomingCommitments: [],
+          budgetAlerts: [],
+          goals: [],
+          pendingConflictsCount: 0,
+        });
+      }
+      if (url.includes("/api/v1/reports/period")) {
+        return mockJson({
+          mode: "BUDGET",
+          startDate: "2026-12-01",
+          endDate: "2026-12-31",
+          incomeCents: "0",
+          grossExpenseCents: "90000",
+          refundsCents: "0",
+          anticipationDiscountsCents: "15000",
+          otherDebtReductionsCents: "5000",
+          expenseCents: "70000",
+          realizedExpenseCents: "70000",
+          pendingExpenseCents: "0",
+          loanDisbursementCents: "0",
+          resultCents: "-70000",
+          totalCreditCardDebtCents: "0",
+          totalLoanDebtCents: "0",
+          totalDebtRemainingCents: "0",
+          expenseBreakdown: [],
+          incomeBreakdown: [],
+        });
+      }
+      return mockJson({});
+    });
+
+    // Archived card hides "Antecipar parcelas" but keeps History button visible
+    wrap(<CreditCardsPage />);
+    expect(await screen.findByText("TV 4K")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Antecipar parcelas de TV 4K/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Histórico de antecipações de TV 4K/i })).toBeInTheDocument();
+    cleanup();
+
+    // Anticipated loan installment with prior partial pay hides "Estornar pag."
+    wrap(<LoansPage />);
+    expect(await screen.findByText(/Financiamento/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Estornar pag\./i })).not.toBeInTheDocument();
+    cleanup();
+
+    // Dashboard renders Estornos vs Desc. antecipação separately
+    wrap(<DashboardPage />);
+    expect(await screen.findByText(/Estornos: R\$ 5,00 · Desc\. antecipação: R\$ 20,00/i)).toBeInTheDocument();
+    cleanup();
+
+    // Reports renders all 3 deduction buckets separately
+    wrap(<ReportsPage />);
+    expect(await screen.findByText(/Estornos: R\$ 0,00 · Desc\. antecipação: R\$ 150,00 · Reduções dívida: R\$ 50,00/i)).toBeInTheDocument();
+    cleanup();
+
+    // Test 100% discount preview "Quitada" on active card when anticipating all open installments
+    const singleOpenPurchase = {
+      ...mandatoryPurchase,
+      installmentCount: 2,
+      totalCents: "40000",
+      netTotalCents: "40000",
+      remainingCents: "40000",
+      installments: [
+        { ...mandatoryPurchase.installments[0]!, id: "so-1", sequence: 1, remainingCents: "0", historicalPaidCents: "20000", isHistoricalPaid: true, invoiceCycle: "2027-01" },
+        { ...mandatoryPurchase.installments[1]!, id: "so-2", sequence: 2, remainingCents: "20000", historicalPaidCents: "0", isHistoricalPaid: false, invoiceCycle: "2027-02" },
+      ],
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/v1/accounts")) return mockJson({ items: [baseAccount] });
+      if (url.includes("/api/v1/categories")) return mockJson({ items: [baseCategory] });
+      if (url.includes("/api/v1/credit-cards")) return mockJson({ items: [baseCard] });
+      if (url.includes("/api/v1/invoices")) return mockJson({ items: mandatoryInvoices });
+      if (url.includes("/api/v1/credit-purchases")) return mockJson({ items: [singleOpenPurchase] });
+      return mockJson({});
+    });
+    wrap(<CreditCardsPage />);
+    await user.click(await screen.findByRole("button", { name: /Antecipar parcelas de TV 4K/i }));
+    const disc = await screen.findByLabelText(/Desconto concedido/i);
+    await user.clear(disc);
+    await user.type(disc, "200,00");
+    const preview100 = await screen.findByRole("region", { name: /Prévia da antecipação/i });
+    expect(preview100.textContent).toContain("Quitada");
   });
 });

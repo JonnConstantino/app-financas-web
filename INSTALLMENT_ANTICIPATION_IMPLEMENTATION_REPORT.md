@@ -126,7 +126,7 @@ A solução segue integralmente a arquitetura em camadas já existente no reposi
 - **Elegibilidade da parcela:** pertence ao empréstimo, `remainingCents > 0`, e não vinculada a outra antecipação ativa.
 - **Cálculo:**
   - `nominalTotalCents` = soma dos saldos pendentes (`remainingCents`) das parcelas selecionadas.
-  - `actualPayCents` obrigatório (`0 <= actualPayCents <= nominalTotalCents`; interface inicia igual a `nominalTotalCents`).
+  - `actualPayCents` obrigatório (`1 <= actualPayCents <= nominalTotalCents`; interface inicia igual a `nominalTotalCents`; pagamento igual a zero não é suportado pelo domínio V1).
   - `discountTotalCents = nominalTotalCents - actualPayCents`.
   - Novo saldo devedor = saldo devedor anterior - `nominalTotalCents`.
 - **Distribuição determinística em centavos:**
@@ -208,10 +208,10 @@ Documentados formalmente em `contracts/command-catalog-v1.json`, `contracts/comm
 - `POST /api/v1/loans/{loan_id}/anticipations/{anticipation_id}/reverse`
 
 ### Idempotência, conflitos e tombstones
-- **Idempotência:** chaveada por `(deviceId, commandId)` no `CommandExecutor`; reenvio do mesmo comando retorna a resposta canônica original sem duplicar descontos, movimentos de parcela ou débitos bancários.
+- **Idempotência:** chaveada globalmente por `operationId` (`sync_operations.operation_id`, UUID v4) associado ao hash canônico (`payload_hash` de comando + versão + dependências + `expectedRevisions` + `payload`) no `CommandExecutor`; reenvio do mesmo comando com mesmo `operationId` e payload idêntico retorna a resposta canônica original sem duplicar descontos, movimentos de parcela ou débitos bancários (`OPERATION_ID_PAYLOAD_MISMATCH` se reutilizado com payload distinto).
 - **Conflitos de revisão:** `REVISION_CONFLICT` (HTTP 409) quando qualquer entidade informada em `expectedRevisions` divergir da revisão atual no servidor.
-- **Principais códigos de erro de domínio:**
-  - `EMPTY_INSTALLMENT_SELECTION`, `DUPLICATE_INSTALLMENT_SELECTION`, `INSTALLMENT_NOT_FOUND`, `INSTALLMENT_ALREADY_PAID`, `INSTALLMENT_PARTIALLY_PAID`, `INSTALLMENT_ALREADY_ANTICIPATED`, `INVALID_TARGET_CYCLE`, `TARGET_INVOICE_FULLY_PAID`, `SOURCE_INVOICE_HAS_PAYMENTS`, `CLOSED_INVOICE_ADJUSTMENT_CONFIRMATION_REQUIRED`, `INVALID_DISCOUNT_AMOUNT`, `INVALID_ACTUAL_PAY_AMOUNT`, `ANTICIPATION_ALREADY_REVERSED`, `ANTICIPATION_REVERSAL_BLOCKED`, `PURCHASE_HAS_ACTIVE_ANTICIPATION`, `INSTALLMENT_ANTICIPATED_LOCKED`, `PAYMENT_BELONGS_TO_ANTICIPATION`, `INSTALLMENT_BELONGS_TO_ANTICIPATION`, `LOAN_HAS_ACTIVE_ANTICIPATION`.
+- **Principais códigos de erro reais de domínio e sync:**
+  - `CARD_ARCHIVED`, `ANTICIPATION_REVERSAL_BLOCKED_CARD_ARCHIVED`, `EMPTY_INSTALLMENT_SELECTION`, `DUPLICATE_INSTALLMENT_SELECTION`, `INSTALLMENT_NOT_FOUND`, `INSTALLMENT_PURCHASE_MISMATCH`, `INSTALLMENT_LOAN_MISMATCH`, `INSTALLMENT_ALREADY_PAID`, `INSTALLMENT_PARTIALLY_PAID`, `INSTALLMENT_HAS_ADJUSTMENTS`, `INSTALLMENT_ALREADY_ANTICIPATED`, `INVALID_TARGET_CYCLE`, `TARGET_INVOICE_BEFORE_PURCHASE`, `TARGET_INVOICE_ALREADY_PAID`, `TARGET_INVOICE_HAS_PAYMENTS`, `SOURCE_INVOICE_HAS_PAYMENTS`, `CONFIRMATION_REQUIRED_CLOSED_INVOICE`, `INVALID_DISCOUNT`, `INVALID_AMOUNT`, `ANTICIPATION_NOT_FOUND`, `ANTICIPATION_ALREADY_REVERSED`, `ANTICIPATION_REVERSAL_BLOCKED_TARGET_INVOICE_PAID`, `ANTICIPATION_REVERSAL_BLOCKED_ORIGIN_INVOICE_PAID`, `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS`, `ANTICIPATION_REVERSAL_BLOCKED_ACCOUNT_ARCHIVED`, `ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY`, `PURCHASE_HAS_ACTIVE_ANTICIPATION`, `INSTALLMENT_ANTICIPATED_LOCKED`, `PAYMENT_BELONGS_TO_ANTICIPATION`, `INSTALLMENT_BELONGS_TO_ANTICIPATION`, `LOAN_HAS_ACTIVE_ANTICIPATION`, `CLIENT_UPGRADE_REQUIRED`.
 - **Tombstones:**
   - `creditPurchase.reverseAnticipation` emite `DELETE` no `sync_journal` para os `credit_adjustment` criados pela antecipação; `credit_installment` e `credit_installment_anticipation` recebem `UPSERT` com revisão incrementada.
   - `loan.reverseAnticipation` emite `DELETE` para `loan_payment`, `transaction` e `loan_adjustment` da antecipação; `loan_installment_anticipation` recebe `UPSERT` (`status = REVERSED`).
@@ -225,10 +225,11 @@ Seguindo o protocolo congelado em `contracts/CONTRACT_FREEZE_V1.md`:
 - **Capability negotiation:** o servidor anuncia em `SERVER_CAPABILITIES` (exposto em `/sync/status`, `/devices/pair` e `/auth/session`):
   - `"credit_purchase.installment_anticipation.v1"`
   - `"loan.partial_anticipation.v1"`
-- **Proteção para clientes Android antigos (sem as capabilities):**
-  - Clientes antigos que realizarem `sync/pull` recebem normalmente as entidades conhecidas (`credit_installment` com `invoiceId` atualizado, `credit_adjustment` com `amountCents`, `loan_payment`, `transaction`, `loan_adjustment`), preservando saldos de conta, saldo devedor de empréstimo e totais líquidos de fatura. Campos extras opcionais (`kind`, `installmentId`, `anticipationId`) e tipos de entidade novos (`credit_installment_anticipation`, `credit_installment_anticipation_item`, `loan_installment_anticipation`, `loan_installment_anticipation_item`) devem ser ignorados por desserializadores permissivos até o upgrade.
-  - Se um cliente antigo tentar executar operações destrutivas ou de sobrescrita que corromperiam uma antecipação ativa (`creditPurchase.update`, `creditPurchase.delete`, `loanPayment.delete`, `loanInstallment.update`, `loan.delete`), o servidor rejeita explicitamente com erro de domínio estruturado (`409 Conflict` / `422`) em vez de corromper os dados silenciosamente.
-  - Backup JSON V1 antigo (sem as novas listas e sem `kind`/`installmentId`/`anticipationId`) continua sendo restaurado sem erro, assumindo `kind = REFUND` e listas vazias por padrão.
+- **Proteção para clientes Android antigos (atualizado após auditoria `AUD-ANT-008`/`AUD-ANT-012`/`CROSS-005`):**
+  - Clientes atualizados informam `clientCapabilities` em `/devices/pair`, `/sync/bootstrap`, `/sync/push` ou via cabeçalho `X-Client-Capabilities`; `GET /api/v1/sync/status` informa `capabilities` e `requiredCapabilities` dinâmico para o dataset atual.
+  - Quando o conjunto de dados ou página de commits contém entidades de antecipação ou `settlementGroupId` e o dispositivo conectado não declara a capacidade requerida, `/sync/bootstrap`, `/sync/push` e `/sync/pull` bloqueiam explicitamente com **HTTP `409 CLIENT_UPGRADE_REQUIRED`** **sem avançar `device.last_cursor`**, impedindo que clientes legados ignorem entidades desconhecidas ou corrompam snapshots.
+  - Em datasets sem antecipações, clientes antigos seguem sincronizando normalmente; mutações incompatíveis sobre compras/empréstimos bloqueados continuam retornando conflitos explícitos (`PURCHASE_HAS_ACTIVE_ANTICIPATION`, `INSTALLMENT_ANTICIPATED_LOCKED`, `PAYMENT_BELONGS_TO_ANTICIPATION`, `INSTALLMENT_BELONGS_TO_ANTICIPATION`, `LOAN_HAS_ACTIVE_ANTICIPATION`) com `currentStates`.
+  - Backup JSON V1 antigo (sem as novas listas e sem `kind`/`installmentId`/`anticipationId`/`settlementGroupId`) continua sendo restaurado sem erro no servidor/web atualizado, assumindo `kind = REFUND`, `settlementGroupId = null` e listas vazias por padrão. Especificação detalhada em `contracts/INSTALLMENT_ANTICIPATION_CORRECTION_SPEC.md`.
 
 ---
 
@@ -341,8 +342,8 @@ Contém vetores determinísticos verificados simultaneamente pelos testes do bac
 ## 15. Impacto sobre funcionalidades existentes
 
 - **Dashboard e resumos mensais (`BUDGET`, `CASH`, `PURCHASES`):**
-  - Cartão: modo `BUDGET` reflete os novos valores líquidos por fatura (incluindo o desconto como redução de despesa na fatura de destino, nunca como receita); modo `CASH` só contabiliza saída quando a fatura é paga; modo `PURCHASES` preserva o valor original na data da compra sem duplicação.
-  - Empréstimo: modo `CASH` contabiliza exatamente `actualPayCents` na data do pagamento; o desconto reduz o saldo devedor sem entrar como receita.
+  - Cartão: modo `BUDGET` separa `refundsCents`, `anticipationDiscountsCents` e `otherDebtReductionsCents` reduzindo a fatura de destino sem contaminar estornos; modo `CASH` só contabiliza saída quando a fatura é paga; modo `PURCHASES` atribui `ANTICIPATION_DISCOUNT` ao período de `purchase.date` respeitando `adj.date <= as_of_date`, preservando o valor bruto original em `grossExpenseCents`.
+  - Empréstimo: modo `CASH` contabiliza exatamente `actualPayCents` na data do pagamento sem deduzir novamente os descontos; modo `BUDGET` separa `anticipationDiscountsCents` (parcelas antecipadas) e `otherDebtReductionsCents` (`loan.settleEarly` e legados), sem jamais contar descontos como receita.
 - **Faturas atuais/futuras e limite do cartão:**
   - Faturas de origem têm seus totais líquidos reduzidos; fatura de destino recebe as parcelas antecipadas e o desconto específico. Limite comprometido é recalculado considerando `net_cents - paid_cents`, reduzindo imediatamente apenas pelo desconto efetivo e liberando o restante somente no pagamento da fatura.
 - **Projeções financeiras, compromissos futuros e calendário:**

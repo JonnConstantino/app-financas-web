@@ -21,6 +21,13 @@ from app.core.errors import AppError
 from app.core.security import utc_now
 from app.domain.finance.backup_codec import validate_snapshot_integrity
 from app.infrastructure.db.models.auth import Device
+from app.infrastructure.db.models.finance import (
+    CreditAdjustmentRecord,
+    CreditInstallmentAnticipationRecord,
+    LoanAdjustmentRecord,
+    LoanInstallmentAnticipationRecord,
+    LoanPaymentRecord,
+)
 from app.infrastructure.db.models.sync import (
     EntityRevision,
     ReportedConflict,
@@ -28,6 +35,141 @@ from app.infrastructure.db.models.sync import (
     SyncCommitChange,
     SyncOperation,
 )
+
+
+CREDIT_ANTICIPATION_CAPABILITY = "credit_purchase.installment_anticipation.v1"
+LOAN_ANTICIPATION_CAPABILITY = "loan.partial_anticipation.v1"
+
+CREDIT_ANTICIPATION_ENTITY_TYPES = frozenset(
+    {
+        "credit_installment_anticipation",
+        "credit_installment_anticipation_item",
+    }
+)
+LOAN_ANTICIPATION_ENTITY_TYPES = frozenset(
+    {
+        "loan_installment_anticipation",
+        "loan_installment_anticipation_item",
+    }
+)
+
+
+def normalize_client_capabilities(capabilities: list[str] | None) -> list[str] | None:
+    if capabilities is None:
+        return None
+    return sorted({c.strip() for c in capabilities if isinstance(c, str) and c.strip()})
+
+
+def update_device_capabilities_if_provided(
+    db: Session,
+    device: Device,
+    client_capabilities: list[str] | None,
+) -> None:
+    if client_capabilities is None:
+        return
+    normalized = normalize_client_capabilities(client_capabilities)
+    if device.capabilities_json != normalized:
+        device.capabilities_json = normalized
+        db.flush()
+
+
+def get_required_capabilities_for_dataset(db: Session) -> list[str]:
+    required: list[str] = []
+    has_credit_ant = (
+        db.scalar(select(CreditInstallmentAnticipationRecord.id).limit(1)) is not None
+        or db.scalar(
+            select(CreditAdjustmentRecord.id)
+            .where(CreditAdjustmentRecord.kind == "ANTICIPATION_DISCOUNT")
+            .limit(1)
+        )
+        is not None
+    )
+    if has_credit_ant:
+        required.append(CREDIT_ANTICIPATION_CAPABILITY)
+
+    has_loan_ant = (
+        db.scalar(select(LoanInstallmentAnticipationRecord.id).limit(1)) is not None
+        or db.scalar(
+            select(LoanPaymentRecord.id)
+            .where(LoanPaymentRecord.settlement_group_id.is_not(None))
+            .limit(1)
+        )
+        is not None
+        or db.scalar(
+            select(LoanAdjustmentRecord.id)
+            .where(LoanAdjustmentRecord.settlement_group_id.is_not(None))
+            .limit(1)
+        )
+        is not None
+    )
+    if has_loan_ant:
+        required.append(LOAN_ANTICIPATION_CAPABILITY)
+    return sorted(required)
+
+
+def _required_capabilities_for_sync_snapshot(snapshot: dict[str, Any]) -> list[str]:
+    required: set[str] = set()
+    if (
+        snapshot.get("creditInstallmentAnticipations")
+        or snapshot.get("creditInstallmentAnticipationItems")
+        or any(
+            isinstance(adj, dict) and adj.get("kind") == "ANTICIPATION_DISCOUNT"
+            for adj in (snapshot.get("creditAdjustments") or [])
+        )
+    ):
+        required.add(CREDIT_ANTICIPATION_CAPABILITY)
+
+    if (
+        snapshot.get("loanInstallmentAnticipations")
+        or snapshot.get("loanInstallmentAnticipationItems")
+        or any(
+            isinstance(item, dict) and item.get("settlementGroupId")
+            for item in (snapshot.get("loanPayments") or [])
+        )
+        or any(
+            isinstance(item, dict) and item.get("settlementGroupId")
+            for item in (snapshot.get("loanAdjustments") or [])
+        )
+    ):
+        required.add(LOAN_ANTICIPATION_CAPABILITY)
+    return sorted(required)
+
+
+def _required_capabilities_for_changes(changes_rows: list[SyncCommitChange]) -> list[str]:
+    required: set[str] = set()
+    for ch in changes_rows:
+        data = ch.data_json if isinstance(ch.data_json, dict) else {}
+        if ch.entity_type in CREDIT_ANTICIPATION_ENTITY_TYPES or (
+            ch.entity_type == "credit_adjustment" and data.get("kind") == "ANTICIPATION_DISCOUNT"
+        ):
+            required.add(CREDIT_ANTICIPATION_CAPABILITY)
+        if ch.entity_type in LOAN_ANTICIPATION_ENTITY_TYPES or (
+            ch.entity_type in ("loan_payment", "loan_adjustment") and bool(data.get("settlementGroupId"))
+        ):
+            required.add(LOAN_ANTICIPATION_CAPABILITY)
+    return sorted(required)
+
+
+def _require_device_capabilities(device: Device, required_caps: list[str], *, context: str) -> None:
+    if not required_caps:
+        return
+    device_caps = set(device.capabilities_json) if isinstance(device.capabilities_json, list) else set()
+    missing = [cap for cap in required_caps if cap not in device_caps]
+    if missing:
+        raise AppError(
+            status_code=409,
+            code="CLIENT_UPGRADE_REQUIRED",
+            message=(
+                "Versão do aplicativo incompatível com antecipação de parcelas existente ou enviada. "
+                "Atualize o aplicativo Android para continuar sincronizando com segurança."
+            ),
+            details={
+                "context": context,
+                "requiredCapabilities": required_caps,
+                "missingCapabilities": missing,
+                "deviceCapabilities": sorted(device_caps),
+            },
+        )
 
 
 def _hash_bootstrap_payload(mode: str, snapshot: dict[str, Any] | None) -> str:
@@ -46,7 +188,9 @@ def bootstrap_dataset(
     epoch: str,
     operation_id: str,
     snapshot: dict[str, Any] | None,
+    client_capabilities: list[str] | None = None,
 ) -> dict[str, Any]:
+    update_device_capabilities_if_provided(db, device, client_capabilities)
     if protocol_version != settings.protocol_version:
         raise AppError(
             status_code=422,
@@ -103,6 +247,11 @@ def bootstrap_dataset(
                 code="SNAPSHOT_REQUIRED",
                 message="Snapshot obrigatório no modo seed.",
             )
+        _require_device_capabilities(
+            device,
+            _required_capabilities_for_sync_snapshot(snapshot),
+            context="bootstrap_seed",
+        )
         try:
             domain_snapshot = sync_snapshot_dict_to_domain(snapshot)
             validate_snapshot_integrity(domain_snapshot)
@@ -203,6 +352,12 @@ def bootstrap_dataset(
             message="Servidor ainda não foi inicializado. Execute seed ou crie dados iniciais antes de join.",
         )
 
+    _require_device_capabilities(
+        device,
+        get_required_capabilities_for_dataset(db),
+        context="bootstrap_join",
+    )
+
     snap_dict = serialize_db_snapshot_for_sync(db)
     revs = db.scalars(
         select(EntityRevision)
@@ -239,7 +394,9 @@ def push_operations(
     device_id: str,
     operations: list[dict[str, Any]],
     request_id: str,
+    client_capabilities: list[str] | None = None,
 ) -> dict[str, Any]:
+    update_device_capabilities_if_provided(db, device, client_capabilities)
     if protocol_version != settings.protocol_version:
         raise AppError(
             status_code=422,
@@ -277,6 +434,11 @@ def push_operations(
 
     results: list[dict[str, Any]] = []
     for op in operations:
+        cmd_name = op["command"]
+        if cmd_name in ("creditPurchase.anticipateInstallments", "creditPurchase.reverseAnticipation"):
+            _require_device_capabilities(device, [CREDIT_ANTICIPATION_CAPABILITY], context="push_operations")
+        elif cmd_name in ("loan.anticipateInstallments", "loan.reverseAnticipation"):
+            _require_device_capabilities(device, [LOAN_ANTICIPATION_CAPABILITY], context="push_operations")
         res = execute_operation(
             db,
             settings,
@@ -316,7 +478,9 @@ def pull_commits(
     limit: int,
     dataset_id: str,
     epoch: str,
+    client_capabilities: list[str] | None = None,
 ) -> dict[str, Any]:
+    update_device_capabilities_if_provided(db, device, client_capabilities)
     state = ensure_dataset_state(db, settings)
     if dataset_id != state.dataset_id:
         raise AppError(
@@ -367,6 +531,11 @@ def pull_commits(
             .where(SyncCommitChange.commit_id.in_(commit_ids))
             .order_by(SyncCommitChange.commit_id.asc(), SyncCommitChange.seq.asc())
         ).all()
+        _require_device_capabilities(
+            device,
+            _required_capabilities_for_changes(list(changes_rows)),
+            context="pull_commits",
+        )
         changes_by_commit: dict[int, list[dict[str, Any]]] = {}
         for ch in changes_rows:
             changes_by_commit.setdefault(ch.commit_id, []).append(

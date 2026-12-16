@@ -91,6 +91,7 @@ class PairDeviceRequest(ApiModel):
     name: str = Field(min_length=1, max_length=100)
     platform: str = Field(default="android", max_length=32)
     protocolVersion: int
+    clientCapabilities: list[str] | None = None
 
 
 class PairDeviceResponse(ApiModel):
@@ -130,3 +131,4 @@ class SyncStatusResponse(ApiModel):
     currentCursor: str
     serverTimeUtc: datetime
     capabilities: list[str] = Field(default_factory=lambda: list(SERVER_CAPABILITIES))
+    requiredCapabilities: list[str] = Field(default_factory=list)

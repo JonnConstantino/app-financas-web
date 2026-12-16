@@ -677,6 +677,7 @@ def snapshot_to_backup_payload_v1(snapshot: FinanceSnapshot) -> dict[str, Any]:
                 "installmentId": lp.installment_id,
                 "accountId": lp.account_id,
                 "anticipationId": lp.anticipation_id,
+                "settlementGroupId": lp.settlement_group_id,
                 "amountCents": lp.amount_cents,
                 "date": lp.date.isoformat(),
                 "time": lp.time.isoformat() if lp.time else None,
@@ -693,6 +694,7 @@ def snapshot_to_backup_payload_v1(snapshot: FinanceSnapshot) -> dict[str, Any]:
                 "loanId": la.loan_id,
                 "installmentId": la.installment_id,
                 "anticipationId": la.anticipation_id,
+                "settlementGroupId": la.settlement_group_id,
                 "reductionCents": la.reduction_cents,
                 "date": la.date.isoformat(),
                 "reason": la.reason,
@@ -1112,6 +1114,7 @@ def backup_payload_v1_to_snapshot(payload: dict[str, Any]) -> FinanceSnapshot:
                 created_at=_parse_ts(x["createdAt"]),
                 updated_at=_parse_ts(x["updatedAt"]),
                 anticipation_id=x.get("anticipationId"),
+                settlement_group_id=x.get("settlementGroupId"),
             )
             for x in payload.get("loanPayments", [])
         ),
@@ -1126,6 +1129,7 @@ def backup_payload_v1_to_snapshot(payload: dict[str, Any]) -> FinanceSnapshot:
                 created_at=_parse_ts(x["createdAt"]),
                 updated_at=_parse_ts(x["updatedAt"]),
                 anticipation_id=x.get("anticipationId"),
+                settlement_group_id=x.get("settlementGroupId"),
             )
             for x in payload.get("loanAdjustments", [])
         ),

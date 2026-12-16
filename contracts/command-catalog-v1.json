@@ -213,7 +213,7 @@
       "commandVersion": 1,
       "androidMethod": "FinanceRepository.reverseCreditPurchaseAnticipation",
       "requiredExpectedRevisions": ["credit_installment_anticipation:anticipationId"],
-      "recommendedExpectedRevisions": ["credit_purchase:purchaseId", "credit_installment:installmentId..."],
+      "recommendedExpectedRevisions": ["credit_purchase:purchaseId", "credit_card:cardId", "credit_installment:installmentId..."],
       "requiredPayloadFields": ["anticipationId"],
       "optionalPayloadFields": ["purchaseId", "reason", "confirmClosedInvoiceAdjustment"],
       "affectedEntities": ["credit_adjustment", "credit_installment", "credit_installment_anticipation"]
@@ -280,6 +280,7 @@
       "androidMethod": "FinanceRepository.settleLoanEarlyWithDiscount",
       "requiredExpectedRevisions": ["loan:loanId", "account:accountId"],
       "requiredPayloadFields": ["loanId", "accountId", "actualPayCents", "date", "reason", "payments", "adjustments"],
+      "optionalPayloadFields": ["settlementGroupId"],
       "affectedEntities": ["transaction", "loan_payment", "loan_adjustment"]
     },
     {

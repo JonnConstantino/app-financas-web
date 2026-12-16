@@ -298,6 +298,30 @@ export function shiftYearMonth(ym: string, deltaMonths: number): string {
   return `${String(ny).padStart(4, "0")}-${String(nm).padStart(2, "0")}`;
 }
 
+export function daysInYearMonth(ym: string): number {
+  const [yStr, mStr] = ym.split("-");
+  const year = Number.parseInt(yStr ?? "2026", 10);
+  const month = Number.parseInt(mStr ?? "1", 10);
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+export function clampDayOfMonthIso(ym: string, configuredDay: number): string {
+  const maxDay = daysInYearMonth(ym);
+  const safeDay = Math.max(1, Math.min(Math.trunc(configuredDay), maxDay));
+  return `${ym}-${String(safeDay).padStart(2, "0")}`;
+}
+
+export function computeCycleWindowIso(
+  cycle: string,
+  closingDay: number,
+  dueDay: number,
+): { closingDate: string; dueDate: string } {
+  const closingDate = clampDayOfMonthIso(cycle, closingDay);
+  const dueMonth = dueDay > closingDay ? cycle : shiftYearMonth(cycle, 1);
+  const dueDate = clampDayOfMonthIso(dueMonth, dueDay);
+  return { closingDate, dueDate };
+}
+
 export function formatDateBr(iso: string | null | undefined): string {
   if (!iso) return "—";
   const parts = iso.slice(0, 10).split("-");

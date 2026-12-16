@@ -204,7 +204,208 @@
       "discountCountedAsIncome": false,
       "reversalIsNonDestructiveHistory": true,
       "blocksSinglePaymentDeleteWhenGrouped": "PAYMENT_BELONGS_TO_ANTICIPATION",
-      "blocksInstallmentUpdateWhenActive": "INSTALLMENT_BELONGS_TO_ANTICIPATION"
+      "blocksInstallmentUpdateWhenActive": "INSTALLMENT_BELONGS_TO_ANTICIPATION",
+      "blocksSubsequentSettleEarlyReversal": "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY",
+      "deleteErrorPrecedenceOrder": ["LOAN_HAS_ACTIVE_ANTICIPATION", "LOAN_HAS_PAYMENTS"]
     }
-  }
+  },
+  "customInstallmentPurchase21xExample": {
+    "description": "AUD-ANT-011: Compra R$ 4.118,90 em 21x (1x R$ 196,30 + 20x R$ 196,13), antecipando últimas 3 (#19-#21) com R$ 10,00 desconto e preservando valores personalizados",
+    "purchaseTotalCents": "411890",
+    "installmentCount": 21,
+    "installmentAmountsCents": [
+      "19630",
+      "19613", "19613", "19613", "19613", "19613",
+      "19613", "19613", "19613", "19613", "19613",
+      "19613", "19613", "19613", "19613", "19613",
+      "19613", "19613", "19613", "19613", "19613"
+    ],
+    "selectedSequences": [19, 20, 21],
+    "discountCents": "1000",
+    "expected": {
+      "nominalAnticipatedCents": "58839",
+      "discountCents": "1000",
+      "netAnticipatedCents": "57839",
+      "perSequenceDiscountCents": {
+        "19": "333",
+        "20": "333",
+        "21": "334"
+      },
+      "preservedSequence1AmountCents": "19630",
+      "purchaseOriginalTotalPreservedCents": "411890",
+      "purchaseResultingObligationCents": "410890"
+    }
+  },
+  "financialReportCanonicalCases": [
+    {
+      "id": "cross_month_card_purchase_nov_anticipated_dec_purchases_mode",
+      "description": "CROSS-003: Compra R$ 600,00 em Nov, antecipação em Dez com R$ 20,00 de desconto",
+      "purchaseDate": "2026-11-10",
+      "purchaseTotalCents": "60000",
+      "firstCycle": "2026-12",
+      "anticipationDate": "2026-12-05",
+      "targetCycle": "2026-12",
+      "discountCents": "2000",
+      "queries": [
+        {
+          "mode": "PURCHASES",
+          "startDate": "2026-11-01",
+          "endDate": "2026-11-30",
+          "asOfDate": "2026-12-10",
+          "expected": {
+            "grossExpenseCents": "60000",
+            "refundsCents": "0",
+            "anticipationDiscountsCents": "2000",
+            "otherDebtReductionsCents": "0",
+            "expenseCents": "58000"
+          }
+        },
+        {
+          "mode": "PURCHASES",
+          "startDate": "2026-12-01",
+          "endDate": "2026-12-31",
+          "asOfDate": "2026-12-10",
+          "expected": {
+            "grossExpenseCents": "0",
+            "refundsCents": "0",
+            "anticipationDiscountsCents": "0",
+            "otherDebtReductionsCents": "0",
+            "expenseCents": "0"
+          }
+        },
+        {
+          "mode": "PURCHASES",
+          "startDate": "2026-11-01",
+          "endDate": "2026-11-30",
+          "asOfDate": "2026-11-30",
+          "expected": {
+            "grossExpenseCents": "60000",
+            "refundsCents": "0",
+            "anticipationDiscountsCents": "0",
+            "otherDebtReductionsCents": "0",
+            "expenseCents": "60000"
+          }
+        },
+        {
+          "mode": "BUDGET",
+          "startDate": "2026-12-01",
+          "endDate": "2026-12-31",
+          "asOfDate": "2026-12-10",
+          "expected": {
+            "grossExpenseCents": "60000",
+            "refundsCents": "0",
+            "anticipationDiscountsCents": "2000",
+            "otherDebtReductionsCents": "0",
+            "expenseCents": "58000"
+          }
+        },
+        {
+          "mode": "CASH",
+          "startDate": "2026-12-01",
+          "endDate": "2026-12-31",
+          "asOfDate": "2026-12-10",
+          "expected": {
+            "grossExpenseCents": "0",
+            "refundsCents": "0",
+            "anticipationDiscountsCents": "0",
+            "otherDebtReductionsCents": "0",
+            "expenseCents": "0"
+          }
+        }
+      ]
+    },
+    {
+      "id": "loan_partial_anticipation_cash_no_double_deduction",
+      "description": "CROSS-004: Empréstimo 3x R$ 300 pago R$ 750 com desconto R$ 150 em modo CASH e BUDGET",
+      "loanNominalAnticipatedCents": "90000",
+      "actualPayCents": "75000",
+      "discountCents": "15000",
+      "expectedCashReport": {
+        "grossExpenseCents": "75000",
+        "refundsCents": "0",
+        "anticipationDiscountsCents": "0",
+        "otherDebtReductionsCents": "0",
+        "expenseCents": "75000",
+        "incomeCents": "0"
+      },
+      "expectedBudgetReport": {
+        "grossExpenseCents": "90000",
+        "refundsCents": "0",
+        "anticipationDiscountsCents": "15000",
+        "otherDebtReductionsCents": "0",
+        "expenseCents": "75000",
+        "incomeCents": "0"
+      }
+    }
+  ],
+  "reversalAndValidationCases": [
+    {
+      "id": "aud_ant_003_archived_card",
+      "errorOnAnticipate": "CARD_ARCHIVED",
+      "errorOnReverse": "ANTICIPATION_REVERSAL_BLOCKED_CARD_ARCHIVED"
+    },
+    {
+      "id": "aud_ant_004_loan_prior_partial_pay_and_double_active",
+      "priorPartialPayErrorOnDelete": "INSTALLMENT_BELONGS_TO_ANTICIPATION",
+      "groupedPayErrorOnDelete": "PAYMENT_BELONGS_TO_ANTICIPATION",
+      "secondActiveAnticipationError": "INSTALLMENT_ALREADY_ANTICIPATED"
+    },
+    {
+      "id": "aud_ant_005_card_reversal_external_undirected_refund_over_historical_paid",
+      "targetCycleHistoricallyPaidCents": "20000",
+      "anticipatedToTargetCents": "20000",
+      "externalUndirectedRefundCents": "15000",
+      "expectedError": "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS"
+    },
+    {
+      "id": "aud_ant_006_uncreated_target_invoice_closing_window",
+      "closingDay": 10,
+      "dueDay": 20,
+      "targetCycle": "2026-12",
+      "asOfDate": "2026-12-10",
+      "expectedEffectiveClosingDate": "2026-12-10",
+      "expectedIsClosed": true,
+      "errorWithoutConfirm": "CONFIRMATION_REQUIRED_CLOSED_INVOICE"
+    },
+    {
+      "id": "aud_ant_007_loan_settle_early_blocks_prior_anticipation_reversal",
+      "requiresSettlementGroupId": true,
+      "expectedError": "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY"
+    },
+    {
+      "id": "aud_and_008_loan_delete_precedence",
+      "expectedFirstError": "LOAN_HAS_ACTIVE_ANTICIPATION"
+    }
+  ],
+  "syncCapabilityCompatibilityMatrix": [
+    {
+      "scenario": "legacy_client_without_capabilities_pulls_dataset_with_anticipation",
+      "clientCapabilities": null,
+      "datasetRequiredCapabilities": ["credit_purchase.installment_anticipation.v1"],
+      "expectedHttpStatus": 409,
+      "expectedCode": "CLIENT_UPGRADE_REQUIRED",
+      "expectedCursorAdvanced": false
+    },
+    {
+      "scenario": "legacy_client_without_capabilities_joins_bootstrap_with_anticipation",
+      "clientCapabilities": [],
+      "datasetRequiredCapabilities": ["loan.partial_anticipation.v1"],
+      "expectedHttpStatus": 409,
+      "expectedCode": "CLIENT_UPGRADE_REQUIRED"
+    },
+    {
+      "scenario": "updated_client_with_capabilities_syncs_normally",
+      "clientCapabilities": [
+        "credit_purchase.custom_installments.v1",
+        "credit_purchase.installment_anticipation.v1",
+        "loan.partial_anticipation.v1",
+        "recurring.calendar_policy.v1"
+      ],
+      "datasetRequiredCapabilities": [
+        "credit_purchase.installment_anticipation.v1",
+        "loan.partial_anticipation.v1"
+      ],
+      "expectedHttpStatus": 200
+    }
+  ]
 }

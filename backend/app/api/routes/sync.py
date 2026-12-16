@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -12,9 +12,11 @@ from app.application.dataset_service import ensure_dataset_state
 from app.application.sync_service import (
     bootstrap_dataset,
     get_persisted_operation,
+    get_required_capabilities_for_dataset,
     pull_commits,
     push_operations,
     report_conflict,
+    update_device_capabilities_if_provided,
 )
 from app.core.config import SERVER_CAPABILITIES, Settings
 from app.core.security import utc_now
@@ -46,6 +48,7 @@ class SyncPushIn(BaseModel):
     datasetId: str
     epoch: str
     deviceId: str
+    clientCapabilities: list[str] | None = None
     operations: list[SyncOperationIn] = Field(min_length=1, max_length=100)
 
 
@@ -56,6 +59,7 @@ class SyncBootstrapIn(BaseModel):
     datasetId: str
     epoch: str
     operationId: str
+    clientCapabilities: list[str] | None = None
     snapshot: dict[str, Any] | None = None
 
 
@@ -71,13 +75,25 @@ class ReportedConflictIn(BaseModel):
     resolved: bool = False
 
 
+def _parse_caps_header(header_val: str | None) -> list[str] | None:
+    if header_val is None:
+        return None
+    return [part.strip() for part in header_val.split(",") if part.strip()]
+
+
 @router.get("/status", response_model=SyncStatusResponse)
 def get_sync_status(
-    _device: Device = Depends(require_device_auth),
+    x_client_capabilities: str | None = Header(default=None, alias="X-Client-Capabilities"),
+    device: Device = Depends(require_device_auth),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> SyncStatusResponse:
+    parsed_caps = _parse_caps_header(x_client_capabilities)
+    if parsed_caps is not None:
+        update_device_capabilities_if_provided(db, device, parsed_caps)
+        db.commit()
     dataset = ensure_dataset_state(db, settings)
+    required_caps = get_required_capabilities_for_dataset(db)
     return SyncStatusResponse(
         service="financas",
         protocolVersion=dataset.protocol_version,
@@ -88,16 +104,19 @@ def get_sync_status(
         currentCursor=str(dataset.current_cursor),
         serverTimeUtc=utc_now(),
         capabilities=list(SERVER_CAPABILITIES),
+        requiredCapabilities=required_caps,
     )
 
 
 @router.post("/bootstrap")
 def post_sync_bootstrap(
     body: SyncBootstrapIn,
+    x_client_capabilities: str | None = Header(default=None, alias="X-Client-Capabilities"),
     device: Device = Depends(require_device_auth),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> dict[str, Any]:
+    effective_caps = body.clientCapabilities if body.clientCapabilities is not None else _parse_caps_header(x_client_capabilities)
     return bootstrap_dataset(
         db,
         settings,
@@ -108,6 +127,7 @@ def post_sync_bootstrap(
         epoch=body.epoch,
         operation_id=body.operationId,
         snapshot=body.snapshot,
+        client_capabilities=effective_caps,
     )
 
 
@@ -115,11 +135,13 @@ def post_sync_bootstrap(
 def post_sync_push(
     body: SyncPushIn,
     request: Request,
+    x_client_capabilities: str | None = Header(default=None, alias="X-Client-Capabilities"),
     device: Device = Depends(require_device_auth),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
 ) -> dict[str, Any]:
     request_id = getattr(request.state, "request_id", "req_unknown")
+    effective_caps = body.clientCapabilities if body.clientCapabilities is not None else _parse_caps_header(x_client_capabilities)
     return push_operations(
         db,
         settings,
@@ -130,6 +152,7 @@ def post_sync_push(
         device_id=body.deviceId,
         operations=[op.model_dump() for op in body.operations],
         request_id=request_id,
+        client_capabilities=effective_caps,
     )
 
 
@@ -139,6 +162,7 @@ def get_sync_pull(
     limit: int = Query(default=50, ge=1, le=200),
     datasetId: str = Query(...),
     epoch: str = Query(...),
+    x_client_capabilities: str | None = Header(default=None, alias="X-Client-Capabilities"),
     device: Device = Depends(require_device_auth),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
@@ -151,6 +175,7 @@ def get_sync_pull(
         limit=limit,
         dataset_id=datasetId,
         epoch=epoch,
+        client_capabilities=_parse_caps_header(x_client_capabilities),
     )
 
 

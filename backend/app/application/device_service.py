@@ -97,6 +97,7 @@ def pair_device(
     name: str,
     platform: str,
     protocol_version: int,
+    client_capabilities: list[str] | None = None,
 ) -> tuple[Device, str, DatasetState]:
     if protocol_version != settings.protocol_version:
         raise AppError(
@@ -153,21 +154,33 @@ def pair_device(
                 message="Dispositivo não pertence ao proprietário atual.",
             )
         # Re-pairing an existing deviceId rotates its token cleanly
+        normalized_caps = (
+            sorted({c.strip() for c in client_capabilities if isinstance(c, str) and c.strip()})
+            if client_capabilities is not None
+            else None
+        )
         existing_device.name = clean_name
         existing_device.platform = clean_platform
         existing_device.protocol_version = protocol_version
+        existing_device.capabilities_json = normalized_caps
         existing_device.token_hash = token_digest
         existing_device.paired_at = now
         existing_device.last_seen_at = now
         existing_device.revoked_at = None
         device = existing_device
     else:
+        normalized_caps = (
+            sorted({c.strip() for c in client_capabilities if isinstance(c, str) and c.strip()})
+            if client_capabilities is not None
+            else None
+        )
         device = Device(
             id=parsed_uuid,
             owner_id=code_record.owner_id,
             name=clean_name,
             platform=clean_platform,
             protocol_version=protocol_version,
+            capabilities_json=normalized_caps,
             token_hash=token_digest,
             paired_at=now,
             last_seen_at=now,

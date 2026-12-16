@@ -53,6 +53,8 @@ export interface CategoryBreakdownItem {
   archived: boolean;
   grossCents: string;
   refundCents: string;
+  anticipationDiscountCents?: string;
+  otherDebtReductionCents?: string;
   totalCents: string;
   percentage: number;
   itemCount: number;
@@ -65,6 +67,8 @@ export interface PeriodReportResponse {
   incomeCents: string;
   grossExpenseCents: string;
   refundsCents: string;
+  anticipationDiscountsCents?: string;
+  otherDebtReductionsCents?: string;
   expenseCents: string;
   realizedExpenseCents: string;
   pendingExpenseCents: string;
@@ -747,6 +751,9 @@ export const financeApi = {
       }),
     });
   },
+
+  getCommandOperation: (operationId: string) =>
+    apiFetch<CommandExecutionResult>(`/api/v1/commands/${encodeURIComponent(operationId)}`),
 
   getDashboard: (params: {
     mode?: FinancialMode;

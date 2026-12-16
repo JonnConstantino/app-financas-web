@@ -9,6 +9,11 @@ import type {
 } from "../../api/financeApi";
 import { Badge, Modal, btnPrimary, btnSecondary, inputCls, labelCls } from "../../components/ui";
 import {
+  EMPTY_CHANNEL_ENTRY,
+  type IdempotentChannelEntry,
+  type SubmitCommandParams,
+} from "../../lib/idempotentCommand";
+import {
   centsToInputValue,
   distributeProportionalCents,
   formatCentsBrl,
@@ -19,28 +24,30 @@ import {
   todayIsoLocal,
 } from "../../lib/money";
 
+type SubmissionOutcome = "applied" | "conflict" | "business_rejected" | "unknown_outcome" | "blocked";
+
 export function LoanAnticipationModal({
   open,
   loan,
   activeAccounts,
   hideValues,
   isPending,
+  getChannelEntry,
+  onSubmitFrozen,
+  onVerifyOrRetry,
+  onDismissChannel,
   onClose,
-  onExecuteCommand,
 }: {
   open: boolean;
   loan: LoanSummaryItem | null;
   activeAccounts: AccountItem[];
   hideValues: boolean;
   isPending: boolean;
+  getChannelEntry: (scopeKey: string) => IdempotentChannelEntry;
+  onSubmitFrozen: (params: SubmitCommandParams) => Promise<SubmissionOutcome>;
+  onVerifyOrRetry: (scopeKey: string) => Promise<SubmissionOutcome>;
+  onDismissChannel: (scopeKey: string) => void;
   onClose: () => void;
-  onExecuteCommand: (params: {
-    command: string;
-    payload: Record<string, unknown>;
-    revs: ExpectedRevision[];
-    operationId?: string;
-    onSuccess?: () => void;
-  }) => void;
 }) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [countInput, setCountInput] = useState("3");
@@ -50,7 +57,12 @@ export function LoanAnticipationModal({
   const [payManuallyEdited, setPayManuallyEdited] = useState(false);
   const [note, setNote] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
-  const [submitOpId, setSubmitOpId] = useState<string>(() => newClientUuid());
+
+  const scopeKey = loan ? `loan-anticipate:${loan.id}` : "loan-anticipate:none";
+  const channel = loan ? getChannelEntry(scopeKey) : EMPTY_CHANNEL_ENTRY;
+  const isSubmitting = channel.status === "submitting";
+  const isUnknown = channel.status === "unknown_outcome";
+  const isLocked = isSubmitting || isUnknown || isPending;
 
   const orderedInstallments = useMemo(
     () => (loan ? [...loan.installments].sort((a, b) => a.sequence - b.sequence) : []),
@@ -70,6 +82,9 @@ export function LoanAnticipationModal({
 
   useEffect(() => {
     if (!open || !loan) return;
+    if (channel.status === "unknown_outcome" || channel.status === "submitting") {
+      return;
+    }
     const defaultCount = Math.min(3, openInstallments.length);
     const initial = openInstallments.slice(-defaultCount);
     const initNominal = initial.reduce((sum, i) => sum + parseCentsBigInt(i.remainingCents), 0n);
@@ -81,7 +96,6 @@ export function LoanAnticipationModal({
     setPayManuallyEdited(false);
     setNote("");
     setFormError(null);
-    setSubmitOpId(newClientUuid());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, loan?.id]);
 
@@ -101,8 +115,14 @@ export function LoanAnticipationModal({
     setPayManuallyEdited(false);
   };
 
-  const applySelection = (items: LoanInstallmentItem[]) => {
+  const clearFeedback = () => {
     setFormError(null);
+    if (loan) onDismissChannel(scopeKey);
+  };
+
+  const applySelection = (items: LoanInstallmentItem[]) => {
+    if (isLocked) return;
+    clearFeedback();
     setSelectedIds(new Set(items.map((i) => i.id)));
     if (!payManuallyEdited) {
       syncPayToNominal(items);
@@ -117,16 +137,19 @@ export function LoanAnticipationModal({
   };
 
   const selectLastN = () => {
+    if (isLocked) return;
     const n = Math.max(1, Math.min(openInstallments.length, Number.parseInt(countInput, 10) || 1));
     applySelection(openInstallments.slice(-n));
   };
 
   const selectFirstFutureN = () => {
+    if (isLocked) return;
     const n = Math.max(1, Math.min(futureOpenInstallments.length, Number.parseInt(countInput, 10) || 1));
     applySelection(futureOpenInstallments.slice(0, n));
   };
 
   const toggleInstallment = (inst: LoanInstallmentItem) => {
+    if (isLocked) return;
     const nextSet = new Set(selectedIds);
     if (nextSet.has(inst.id)) nextSet.delete(inst.id);
     else nextSet.add(inst.id);
@@ -171,13 +194,13 @@ export function LoanAnticipationModal({
       accountId &&
       selectedInstallments.length > 0 &&
       actualPayValid &&
-      !isPending,
+      !isLocked,
   );
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!loan || isPending) return;
-    setFormError(null);
+    if (!loan || isLocked) return;
+    clearFeedback();
     if (selectedInstallments.length === 0) {
       setFormError("Selecione ao menos uma parcela em aberto.");
       return;
@@ -197,9 +220,11 @@ export function LoanAnticipationModal({
       })),
     ];
 
-    onExecuteCommand({
+    const outcome = await onSubmitFrozen({
+      scopeKey,
       command: "loan.anticipateInstallments",
-      operationId: submitOpId,
+      label: `Antecipar parcelas — ${loan.name}`,
+      expectedRevisions: revs,
       payload: {
         id: newClientUuid(),
         loanId: loan.id,
@@ -209,12 +234,10 @@ export function LoanAnticipationModal({
         date: payDate,
         note: note.trim() || null,
       },
-      revs,
-      onSuccess: () => {
-        setSubmitOpId(newClientUuid());
-        onClose();
-      },
     });
+    if (outcome === "applied") {
+      onClose();
+    }
   };
 
   return (
@@ -226,9 +249,50 @@ export function LoanAnticipationModal({
     >
       {loan && (
         <form onSubmit={handleSubmit} className="space-y-4">
-          {formError && (
-            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
-              {formError}
+          {(channel.status === "unknown_outcome" ||
+            (channel.status === "submitting" && Boolean(channel.frozen))) && (
+            <div
+              role="alert"
+              className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+            >
+              <p className="font-semibold">
+                Resultado ainda não confirmado no servidor (solicitação preservada)
+              </p>
+              {channel.errorMessage && <p>{channel.errorMessage}</p>}
+              <p className="font-mono text-[11px] opacity-80">
+                operationId: {channel.frozen?.operationId}
+              </p>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={async () => {
+                  const outcome = await onVerifyOrRetry(scopeKey);
+                  if (outcome === "applied") onClose();
+                }}
+                className={btnPrimary}
+              >
+                {isSubmitting
+                  ? "Verificando no servidor..."
+                  : "Verificar status / Reenviar mesma operação"}
+              </button>
+            </div>
+          )}
+
+          {channel.status === "conflict" && (
+            <div
+              role="alert"
+              className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+            >
+              <strong>Conflito de revisão detectado:</strong> {channel.errorMessage} Os valores foram atualizados; revise antes de confirmar novamente.
+            </div>
+          )}
+
+          {(formError || channel.status === "business_rejected") && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200"
+            >
+              {formError ?? channel.errorMessage}
             </div>
           )}
 
@@ -244,20 +308,22 @@ export function LoanAnticipationModal({
                 min={1}
                 max={Math.max(1, openInstallments.length)}
                 value={countInput}
+                disabled={isLocked}
                 onChange={(e) => setCountInput(e.target.value)}
                 className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
               />
-              <button type="button" onClick={selectLastN} className={btnSecondary}>
+              <button type="button" onClick={selectLastN} disabled={isLocked} className={btnSecondary}>
                 Últimas {countInput || 1} parcelas
               </button>
-              <button type="button" onClick={selectFirstFutureN} className={btnSecondary}>
+              <button type="button" onClick={selectFirstFutureN} disabled={isLocked} className={btnSecondary}>
                 Primeiras {countInput || 1} futuras
               </button>
             </div>
             <button
               type="button"
+              disabled={isLocked}
               onClick={() => applySelection([])}
-              className="text-slate-500 hover:underline"
+              className="text-slate-500 hover:underline disabled:opacity-50"
             >
               Limpar seleção
             </button>
@@ -294,6 +360,7 @@ export function LoanAnticipationModal({
                             type="checkbox"
                             aria-label={`Selecionar parcela ${inst.sequence}/${loan.totalInstallmentCount}`}
                             checked={checked}
+                            disabled={isLocked}
                             onChange={() => toggleInstallment(inst)}
                           />
                         ) : (
@@ -334,7 +401,11 @@ export function LoanAnticipationModal({
                 id="ln-ant-acc"
                 required
                 value={accountId}
-                onChange={(e) => setAccountId(e.target.value)}
+                disabled={isLocked}
+                onChange={(e) => {
+                  setAccountId(e.target.value);
+                  clearFeedback();
+                }}
                 className={inputCls}
               >
                 {activeAccounts.map((a) => (
@@ -353,7 +424,11 @@ export function LoanAnticipationModal({
                 type="date"
                 required
                 value={payDate}
-                onChange={(e) => setPayDate(e.target.value)}
+                disabled={isLocked}
+                onChange={(e) => {
+                  setPayDate(e.target.value);
+                  clearFeedback();
+                }}
                 className={inputCls}
               />
             </div>
@@ -376,10 +451,11 @@ export function LoanAnticipationModal({
                 id="ln-ant-pay"
                 required
                 value={actualPayInput}
+                disabled={isLocked}
                 onChange={(e) => {
                   setActualPayInput(e.target.value);
                   setPayManuallyEdited(true);
-                  setFormError(null);
+                  clearFeedback();
                 }}
                 className={inputCls}
                 placeholder="0,00"
@@ -399,7 +475,11 @@ export function LoanAnticipationModal({
             <input
               id="ln-ant-note"
               value={note}
-              onChange={(e) => setNote(e.target.value)}
+              disabled={isLocked}
+              onChange={(e) => {
+                setNote(e.target.value);
+                clearFeedback();
+              }}
               className={inputCls}
               placeholder="Ex.: Amortização antecipada das últimas parcelas com desconto de juros"
             />

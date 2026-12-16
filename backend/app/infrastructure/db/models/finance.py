@@ -418,6 +418,7 @@ class LoanPaymentRecord(Base):
         Index("ix_loan_payments_installment_id", "installment_id"),
         Index("ix_loan_payments_account_id", "account_id"),
         Index("ix_loan_payments_anticipation_id", "anticipation_id"),
+        Index("ix_loan_payments_settlement_group_id", "settlement_group_id"),
         Index("ix_loan_payments_date", "date"),
         CheckConstraint("amount_cents BETWEEN 1 AND 99999999999", name="amount_positive_bounds"),
     )
@@ -430,6 +431,7 @@ class LoanPaymentRecord(Base):
     anticipation_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("loan_installment_anticipations.id", ondelete="RESTRICT"), nullable=True
     )
+    settlement_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False)
     time: Mapped[time | None] = mapped_column(Time, nullable=True)
@@ -447,6 +449,7 @@ class LoanAdjustmentRecord(Base):
         Index("ix_loan_adjustments_loan_id", "loan_id"),
         Index("ix_loan_adjustments_installment_id", "installment_id"),
         Index("ix_loan_adjustments_anticipation_id", "anticipation_id"),
+        Index("ix_loan_adjustments_settlement_group_id", "settlement_group_id"),
         Index("ix_loan_adjustments_date", "date"),
         CheckConstraint("reduction_cents BETWEEN 1 AND 99999999999", name="reduction_positive_bounds"),
     )
@@ -459,6 +462,7 @@ class LoanAdjustmentRecord(Base):
     anticipation_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("loan_installment_anticipations.id", ondelete="RESTRICT"), nullable=True
     )
+    settlement_group_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     reduction_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)

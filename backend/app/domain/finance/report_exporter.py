@@ -147,7 +147,9 @@ def export_xlsx_bytes(snapshot: FinanceSnapshot, options: ReportExportOptions) -
         [_text_cell("Saldo livre consolidado (R$)"), _cents_num(consolidated.total_free_balance_cents)],
         [_text_cell("Receitas no período (R$)"), _cents_num(report.income_cents)],
         [_text_cell("Despesas brutas no período (R$)"), _cents_num(report.gross_expense_cents)],
-        [_text_cell("Estornos/Ajustes no período (R$)"), _cents_num(report.refunds_cents)],
+        [_text_cell("Estornos no período (R$)"), _cents_num(report.refunds_cents)],
+        [_text_cell("Descontos por antecipação no período (R$)"), _cents_num(report.anticipation_discounts_cents)],
+        [_text_cell("Outras reduções de dívida no período (R$)"), _cents_num(report.other_debt_reductions_cents)],
         [_text_cell("Despesas líquidas no período (R$)"), _cents_num(report.expense_cents)],
         [_text_cell("Resultado do período (R$)"), _cents_num(report.result_cents)],
         [_text_cell("Dívida em cartões (R$)"), _cents_num(report.total_credit_card_debt_cents)],
@@ -435,9 +437,13 @@ def export_xlsx_bytes(snapshot: FinanceSnapshot, options: ReportExportOptions) -
     ] + [
         [
             _text_cell(
-                "EMPRESTIMO_DESCONTO_ANTECIPACAO"
-                if la.anticipation_id is not None
-                else "EMPRESTIMO_DESCONTO"
+                "EMPRESTIMO_QUITACAO_DESCONTO"
+                if la.settlement_group_id is not None
+                else (
+                    "EMPRESTIMO_DESCONTO_ANTECIPACAO"
+                    if la.anticipation_id is not None
+                    else "EMPRESTIMO_DESCONTO"
+                )
             ),
             _text_cell(la.id),
             _text_cell(la.date.isoformat()),

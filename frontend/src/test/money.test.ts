@@ -3,6 +3,7 @@ import anticipationFixture from "../../../contracts/fixtures/installment_anticip
 
 import {
   centsToInputValue,
+  computeCycleWindowIso,
   distributeProportionalCents,
   formatCentsBrl,
   isCustomInstallmentDistribution,
@@ -69,5 +70,24 @@ describe("money utilities (BigInt exact cents parity)", () => {
       const sum = Object.values(got).reduce((acc, v) => acc + BigInt(v), 0n);
       expect(sum.toString()).toBe(c.totalToDistributeCents);
     }
+  });
+
+  it("computes cycle windows matching backend/Android leap-year, clamping, and year rollover rules", () => {
+    expect(computeCycleWindowIso("2026-02", 31, 5)).toEqual({
+      closingDate: "2026-02-28",
+      dueDate: "2026-03-05",
+    });
+    expect(computeCycleWindowIso("2024-02", 31, 31)).toEqual({
+      closingDate: "2024-02-29",
+      dueDate: "2024-03-31",
+    });
+    expect(computeCycleWindowIso("2026-12", 15, 10)).toEqual({
+      closingDate: "2026-12-15",
+      dueDate: "2027-01-10",
+    });
+    expect(computeCycleWindowIso("2026-12", 10, 20)).toEqual({
+      closingDate: "2026-12-10",
+      dueDate: "2026-12-20",
+    });
   });
 });

@@ -29,6 +29,8 @@ class LoanInstallmentSummary:
     state: LoanInstallmentState
     payments: list[LoanPayment]
     adjustments: list[LoanAdjustment]
+    anticipation_discount_cents: int = 0
+    other_reduction_cents: int = 0
 
 
 @dataclass(frozen=True)
@@ -111,7 +113,11 @@ class LoanEngine:
                     reverse=True,
                 )
                 adjustments = list(adjustments_by_inst.get(inst.id, []))
-                reduction = min(sum(a.reduction_cents for a in adjustments), inst.amount_cents)
+                raw_ant_disc = sum(a.reduction_cents for a in adjustments if a.anticipation_id is not None)
+                raw_other_red = sum(a.reduction_cents for a in adjustments if a.anticipation_id is None)
+                ant_disc = min(raw_ant_disc, inst.amount_cents)
+                other_red = min(raw_other_red, max(0, inst.amount_cents - ant_disc))
+                reduction = ant_disc + other_red
                 net_amount = max(0, inst.amount_cents - reduction)
                 cash_paid = sum(p.amount_cents for p in payments)
                 total_paid = min(inst.historical_paid_cents + cash_paid, net_amount)
@@ -137,6 +143,8 @@ class LoanEngine:
                         state=state,
                         payments=payments,
                         adjustments=adjustments,
+                        anticipation_discount_cents=ant_disc,
+                        other_reduction_cents=other_red,
                     )
                 )
 

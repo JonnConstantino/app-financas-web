@@ -326,6 +326,11 @@ components:
         protocolVersion:
           type: integer
           const: 1
+        clientCapabilities:
+          type: ["array", "null"]
+          description: Capacidades suportadas pelo aplicativo cliente para bloqueio seguro de recursos incompatíveis.
+          items:
+            type: string
 
     PairDeviceResponse:
       type: object
@@ -421,6 +426,13 @@ components:
             - "credit_purchase.installment_anticipation.v1"
             - "loan.partial_anticipation.v1"
             - "recurring.calendar_policy.v1"
+        requiredCapabilities:
+          type: array
+          description: Capacidades mínimas exigidas para sincronizar este dataset sem corrupção semântica.
+          items:
+            type: string
+          example:
+            - "credit_purchase.installment_anticipation.v1"
 
     ExpectedRevision:
       type: object
@@ -487,6 +499,10 @@ components:
           $ref: "#/components/schemas/UuidString"
         deviceId:
           $ref: "#/components/schemas/UuidString"
+        clientCapabilities:
+          type: ["array", "null"]
+          items:
+            type: string
         operations:
           type: array
           minItems: 1
@@ -620,6 +636,10 @@ components:
         loanInstallments: { type: array, items: { type: object } }
         loanPayments: { type: array, items: { type: object } }
         loanAdjustments: { type: array, items: { type: object } }
+        creditInstallmentAnticipations: { type: array, items: { type: object } }
+        creditInstallmentAnticipationItems: { type: array, items: { type: object } }
+        loanInstallmentAnticipations: { type: array, items: { type: object } }
+        loanInstallmentAnticipationItems: { type: array, items: { type: object } }
         recurringRules: { type: array, items: { type: object } }
         recurringOccurrences: { type: array, items: { type: object } }
         budgets: { type: array, items: { type: object } }
@@ -643,6 +663,10 @@ components:
           $ref: "#/components/schemas/UuidString"
         operationId:
           $ref: "#/components/schemas/UuidString"
+        clientCapabilities:
+          type: ["array", "null"]
+          items:
+            type: string
         snapshot:
           oneOf:
             - $ref: "#/components/schemas/SyncSnapshotPayload"
@@ -1060,8 +1084,14 @@ paths:
       security:
         - DeviceBearerAuth: []
       summary: Retorna página ordenada de commits atômicos completos após o cursor informado
-      description: Contrato normativo Fase 2. Nunca divide um commit no meio; cursor exclusivo.
+      description: Contrato normativo Fase 2. Nunca divide um commit no meio; cursor exclusivo. Retorna 409 CLIENT_UPGRADE_REQUIRED sem avançar cursor se o cliente não suportar entidades de antecipação presentes na página.
       parameters:
+        - name: X-Client-Capabilities
+          in: header
+          required: false
+          schema:
+            type: string
+          description: Lista separada por vírgula com as capabilities atuais do cliente.
         - name: cursor
           in: query
           required: true
@@ -1187,6 +1217,32 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /commands/{operationId}:
+    get:
+      tags: [Finance]
+      security:
+        - WebSessionCookie: []
+      summary: Consulta o resultado persistido de uma operação Web por operationId para reconciliação pós-timeout
+      parameters:
+        - name: operationId
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/UuidString"
+      responses:
+        "200":
+          description: Resultado idempotente persistido (applied, conflict ou rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncOperationResult"
+        "404":
+          description: Operação não encontrada no servidor
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /dashboard:
     get:
       tags: [Finance]
@@ -1202,7 +1258,8 @@ paths:
       tags: [Finance]
       security:
         - WebSessionCookie: []
-      summary: Relatório financeiro nos modos BUDGET, CASH ou PURCHASES (sem truncar estornos líquidos negativos)
+      summary: Relatório financeiro nos modos BUDGET, CASH ou PURCHASES (separa refundsCents, anticipationDiscountsCents e otherDebtReductionsCents)
+      description: No modo PURCHASES, descontos de antecipação de cartão abatem a competência da compra original respeitando asOfDate; em BUDGET reduzem o ciclo da fatura de destino/parcela; em CASH não duplicam descontos já líquidos. Inclui anticipationDiscountsCents, otherDebtReductionsCents e equivalentes por categoria.
       responses:
         "200":
           description: Relatório do período

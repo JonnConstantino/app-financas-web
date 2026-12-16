@@ -24,6 +24,8 @@ import {
   labelCls,
 } from "../../components/ui";
 import { useUiPreferences } from "../../components/UiPreferencesContext";
+import { useIdempotentCommandRegistry } from "../../lib/idempotentCommand";
+import { canPurchaseAnticipate } from "./creditAnticipationEligibility";
 import {
   centsToInputValue,
   colorHexToCss,
@@ -142,6 +144,18 @@ export function CreditCardsPage() {
       setSuccess(null);
       setError(err);
       setPurchaseSubmitOpId(newClientUuid());
+    },
+  });
+
+  const antCommandRegistry = useIdempotentCommandRegistry({
+    onApplied: async (res) => {
+      setError(null);
+      await invalidateAllFinancialQueries(queryClient);
+      setSuccess(`Operação de antecipação registrada (commit #${res.commitCursor ?? "—"}).`);
+    },
+    onConflict: async () => {
+      setSuccess(null);
+      await invalidateAllFinancialQueries(queryClient);
     },
   });
 
@@ -268,24 +282,12 @@ export function CreditCardsPage() {
         editingPurchase.installments.some((inst) => inst.invoiceHasCashPayments)),
   );
 
-  const canPurchaseAnticipate = (p: CreditPurchaseItem): boolean => {
-    if (p.installmentCount <= 1) return false;
-    const eligible = p.installments.filter(
-      (it) =>
-        it.canAnticipate !== false &&
-        !it.isAnticipated &&
-        parseCentsBigInt(it.remainingCents) > 0n &&
-        parseCentsBigInt(it.historicalPaidCents) === 0n &&
-        parseCentsBigInt(it.allocatedPaidCents) === 0n &&
-        parseCentsBigInt(it.adjustedCents) === 0n &&
-        !it.invoiceHasCashPayments,
-    );
-    if (eligible.length === 0) return false;
-    const maxEligibleCycle = eligible.reduce(
-      (max, it) => (it.invoiceCycle > max ? it.invoiceCycle : max),
-      eligible[0]!.invoiceCycle,
-    );
-    return maxEligibleCycle > p.firstCycle;
+  const isPurchaseEligibleToAnticipate = (p: CreditPurchaseItem): boolean => {
+    const entry = antCommandRegistry.getEntry(`cc-anticipate:${p.id}`);
+    if (entry.status === "unknown_outcome" || entry.status === "submitting") return true;
+    const card = cardMap.get(p.cardId);
+    const cardInvs = invoices.filter((inv) => inv.cardId === p.cardId);
+    return canPurchaseAnticipate(p, card, cardInvs, todayIsoLocal());
   };
 
   const isStructuralEdit = Boolean(
@@ -1077,7 +1079,7 @@ export function CreditCardsPage() {
                     </td>
                     <td className="px-4 py-2.5 text-right">
                       <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                        {canPurchaseAnticipate(p) && (
+                        {isPurchaseEligibleToAnticipate(p) && (
                           <button
                             type="button"
                             onClick={() => setAnticipationModal({ purchaseId: p.id, tab: "anticipate" })}
@@ -1473,10 +1475,11 @@ export function CreditCardsPage() {
             initialTab={anticipationModal?.tab ?? "anticipate"}
             hideValues={hideValues}
             isPending={commandMutation.isPending}
+            getChannelEntry={antCommandRegistry.getEntry}
+            onSubmitFrozen={antCommandRegistry.submitNew}
+            onVerifyOrRetry={antCommandRegistry.verifyOrRetry}
+            onDismissChannel={antCommandRegistry.dismissFeedback}
             onClose={() => setAnticipationModal(null)}
-            onExecuteCommand={({ command, payload, revs, operationId, onSuccess }) =>
-              commandMutation.mutate({ command, payload, revs, operationId }, { onSuccess })
-            }
           />
         );
       })()}

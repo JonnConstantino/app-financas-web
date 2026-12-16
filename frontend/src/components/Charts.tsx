@@ -153,19 +153,31 @@ export function IncomeVsExpenseChart({
   incomeCents,
   expenseCents,
   refundsCents,
+  anticipationDiscountsCents,
+  otherDebtReductionsCents,
   resultCents,
   hideValues,
 }: {
   incomeCents: string;
   expenseCents: string;
   refundsCents: string;
+  anticipationDiscountsCents?: string;
+  otherDebtReductionsCents?: string;
   resultCents: string;
   hideValues: boolean;
 }) {
+  const discCents = parseCentsBigInt(anticipationDiscountsCents ?? "0");
+  const otherRedCents = parseCentsBigInt(otherDebtReductionsCents ?? "0");
   const rows = [
     { label: "Receitas", cents: parseCentsBigInt(incomeCents), color: "#10b981" },
     { label: "Despesas líquidas", cents: parseCentsBigInt(expenseCents), color: "#f43f5e" },
-    { label: "Estornos/Descontos", cents: parseCentsBigInt(refundsCents), color: "#0ea5e9" },
+    { label: "Estornos", cents: parseCentsBigInt(refundsCents), color: "#0ea5e9" },
+    ...(discCents > 0n
+      ? [{ label: "Desc. antecipação", cents: discCents, color: "#059669" }]
+      : []),
+    ...(otherRedCents > 0n
+      ? [{ label: "Outras reduções dívida", cents: otherRedCents, color: "#6366f1" }]
+      : []),
     {
       label: "Resultado",
       cents: parseCentsBigInt(resultCents),

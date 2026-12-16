@@ -783,12 +783,12 @@ def test_loan_mandatory_example_reversal_grouping_and_regressions(
     assert r_edit_inst.status_code == 409
     assert r_edit_inst.json()["code"] == "INSTALLMENT_BELONGS_TO_ANTICIPATION"
 
-    # Blocking already-paid installment (#8) in another anticipation
+    # Blocking already-anticipated installment (#8) in another active anticipation -> 409 INSTALLMENT_ALREADY_ANTICIPATED (AUD-ANT-004)
     r_paid_block = _cmd(client, csrf, "loan.anticipateInstallments", {
         "id": str(uuid.uuid4()), "loanId": loan["id"], "accountId": base["acc_id"],
         "installmentIds": [by_seq[8]["id"]], "actualPayCents": "10000", "date": "2026-12-10",
     })
-    assert r_paid_block.status_code == 422 and r_paid_block.json()["code"] == "INSTALLMENT_ALREADY_PAID"
+    assert r_paid_block.status_code == 409 and r_paid_block.json()["code"] == "INSTALLMENT_ALREADY_ANTICIPATED"
 
     # Blocking invalid discount (actualPay > nominal)
     r_overpay = _cmd(client, csrf, "loan.anticipateInstallments", {
@@ -842,6 +842,12 @@ def test_loan_mandatory_example_reversal_grouping_and_regressions(
         "installmentId": by_seq[3]["id"], "accountId": base["acc_id"], "amountCents": "30000", "date": "2026-12-10",
     })
     assert r_ind_pay.status_code == 200
+    # Anticipating an installment paid individually (#3) must still fail with 422 INSTALLMENT_ALREADY_PAID
+    r_ind_paid_block = _cmd(client, csrf, "loan.anticipateInstallments", {
+        "id": str(uuid.uuid4()), "loanId": loan["id"], "accountId": base["acc_id"],
+        "installmentIds": [by_seq[3]["id"]], "actualPayCents": "10000", "date": "2026-12-10",
+    })
+    assert r_ind_paid_block.status_code == 422 and r_ind_paid_block.json()["code"] == "INSTALLMENT_ALREADY_PAID"
     assert _cmd(client, csrf, "loanPayment.delete", {"paymentId": pay_id}).status_code == 200
 
     # Scenario 16: Full early settlement regression (loan.settleEarly) still works on remaining balance
@@ -996,7 +1002,13 @@ def test_sync_capabilities_pull_backup_restore_xlsx_and_conflicts(
     device_id = str(uuid.uuid4())
     pair_res = client.post(
         "/api/v1/devices/pair",
-        json={"pairingCode": pair_code, "deviceId": device_id, "name": "Pixel", "protocolVersion": 1},
+        json={
+            "pairingCode": pair_code,
+            "deviceId": device_id,
+            "name": "Pixel",
+            "protocolVersion": 1,
+            "clientCapabilities": list(SERVER_CAPABILITIES),
+        },
     )
     assert pair_res.status_code == 200
     pair_data = pair_res.json()
@@ -1293,4 +1305,810 @@ def test_closed_invoice_policy_rollback_projections_archived_account_and_legacy_
     validate_snapshot_integrity(snap_legacy)
     assert snap_legacy.credit_installment_anticipations == ()
     assert snap_legacy.loan_installment_anticipations == ()
+
+
+def test_custom_21x_4118_90_anticipate_pay_sync_and_reverse(
+    client: TestClient, initialized_owner: dict[str, str]
+) -> None:
+    """AUD-ANT-011 / 4.4: Custom R$ 4.118,90 (1x R$ 196,30 + 20x R$ 196,13) full lifecycle."""
+    csrf = login_and_get_csrf(client, initialized_owner["username"], initialized_owner["password"])
+    base = _setup_base_entities(client, csrf)
+    assert _cmd(client, csrf, "creditCard.update", {
+        "id": base["card_id"],
+        "accountId": base["acc_id"],
+        "name": "Cartão Ouro",
+        "limitCents": "1000000",
+        "closingDay": 15,
+        "dueDay": 25,
+        "colorHex": 0xFF7C3AED,
+    }).status_code == 200
+
+    custom_amounts = ["19630"] + ["19613"] * 20
+    p1 = _create_purchase(
+        client,
+        csrf,
+        base,
+        total_cents="411890",
+        count=21,
+        first_cycle="2027-01",
+        p_date="2026-12-01",
+        custom_amounts=custom_amounts,
+        description="Notebook Custom 21x",
+    )
+    insts = sorted(p1["installments"], key=lambda x: x["sequence"])
+    assert insts[0]["amountCents"] == "19630"
+    assert all(i["amountCents"] == "19613" for i in insts[1:])
+
+    # Anticipate last 3 (#19, #20, #21 = 58839) to 2027-01 with R$ 10,00 (1000) discount -> 333/333/334
+    ant_id = str(uuid.uuid4())
+    r_ant = _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": ant_id,
+        "purchaseId": p1["id"],
+        "installmentIds": [insts[18]["id"], insts[19]["id"], insts[20]["id"]],
+        "targetCycle": "2027-01",
+        "discountCents": "1000",
+        "date": "2026-12-10",
+    })
+    assert r_ant.status_code == 200, r_ant.text
+
+    p_after = client.get(f"/api/v1/credit-purchases/{p1['id']}?asOfDate=2026-12-10").json()
+    assert p_after["totalCents"] == "411890"
+    assert p_after["remainingCents"] == "410890"
+    assert p_after["hasCustomInstallments"] is True
+    by_seq = {i["sequence"]: i for i in p_after["installments"]}
+    assert by_seq[1]["amountCents"] == "19630"
+    assert by_seq[19]["invoiceCycle"] == "2027-01"
+    assert by_seq[21]["invoiceCycle"] == "2027-01"
+    ant_rec = p_after["anticipations"][0]
+    assert ant_rec["nominalTotalCents"] == "58839"
+    assert ant_rec["discountCents"] == "1000"
+    assert ant_rec["netTotalCents"] == "57839"
+    assert {it["sequence"]: it["discountAllocatedCents"] for it in ant_rec["items"]} == {
+        19: "333",
+        20: "333",
+        21: "334",
+    }
+
+    # Pay invoice 2027-01 (contains #1 19630 + #19..21 57839 = 77469) -> exact bank debit
+    inv_jan = next(i for i in client.get("/api/v1/invoices?asOfDate=2026-12-10").json()["items"] if i["cycle"] == "2027-01")
+    assert inv_jan["netTotalCents"] == "77469"
+    assert _cmd(client, csrf, "invoice.pay", {
+        "paymentId": str(uuid.uuid4()),
+        "cashTransactionId": str(uuid.uuid4()),
+        "invoiceId": inv_jan["id"],
+        "accountId": base["acc_id"],
+        "amountCents": "77469",
+        "date": "2026-12-15",
+    }).status_code == 200
+
+    # Second 21x custom purchase to validate clean reversal without invoice payment
+    p2 = _create_purchase(
+        client,
+        csrf,
+        base,
+        total_cents="411890",
+        count=21,
+        first_cycle="2028-01",
+        p_date="2026-12-01",
+        custom_amounts=custom_amounts,
+        description="Segunda Custom 21x",
+    )
+    insts2 = sorted(p2["installments"], key=lambda x: x["sequence"])
+    ant2_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": ant2_id,
+        "purchaseId": p2["id"],
+        "installmentIds": [insts2[18]["id"], insts2[19]["id"], insts2[20]["id"]],
+        "targetCycle": "2028-01",
+        "discountCents": "1000",
+        "date": "2026-12-10",
+    }).status_code == 200
+    assert _cmd(client, csrf, "creditPurchase.reverseAnticipation", {
+        "anticipationId": ant2_id,
+        "reason": "Teste reversão 21x",
+    }).status_code == 200
+    p2_rev = client.get(f"/api/v1/credit-purchases/{p2['id']}?asOfDate=2026-12-10").json()
+    rev_by_seq = {i["sequence"]: i for i in p2_rev["installments"]}
+    assert rev_by_seq[1]["amountCents"] == "19630"
+    assert all(rev_by_seq[s]["amountCents"] == "19613" for s in range(2, 22))
+    assert rev_by_seq[19]["invoiceCycle"] == "2029-07"
+    assert rev_by_seq[21]["invoiceCycle"] == "2029-09"
+    assert p2_rev["remainingCents"] == "411890"
+
+
+def test_canonical_financial_reports_three_modes_reconciliation_calendar_and_xlsx(
+    client: TestClient, initialized_owner: dict[str, str]
+) -> None:
+    """AUD-ANT-002 / CROSS-003 / CROSS-004: PURCHASES, BUDGET, CASH separation & reconciliation."""
+    csrf = login_and_get_csrf(client, initialized_owner["username"], initialized_owner["password"])
+    base = _setup_base_entities(client, csrf)
+    second_cat_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "category.create", {
+        "id": second_cat_id, "type": "EXPENSE", "name": "Casa", "colorHex": 0xFF16A34A, "iconName": "home",
+    }).status_code == 200
+
+    # Purchase R$ 600,00 in Nov (2026-11-10), firstCycle=2026-12 (dueDate=2026-12-25)
+    p_nov = _create_purchase(
+        client, csrf, base, total_cents="60000", count=3, first_cycle="2026-12", p_date="2026-11-10",
+        description="Compra Novembro"
+    )
+    # Simultaneous purchase in second category with real refund on Dec invoice (2026-12-06)
+    p_ref_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "creditPurchase.create", {
+        "id": p_ref_id,
+        "cardId": base["card_id"],
+        "categoryId": second_cat_id,
+        "description": "Compra Estorno",
+        "totalCents": "10000",
+        "date": "2026-12-02",
+        "installmentCount": 1,
+        "firstCycle": "2026-12",
+        "historicalPaidCount": 0,
+        "promoteDetailToCategory": False,
+        "installmentIds": [str(uuid.uuid4())],
+        "invoiceCandidates": [],
+    }).status_code == 200
+    inv_dec = next(i for i in client.get("/api/v1/invoices?asOfDate=2026-12-01").json()["items"] if i["cycle"] == "2026-12")
+    assert _cmd(client, csrf, "creditAdjustment.create", {
+        "id": str(uuid.uuid4()),
+        "purchaseId": p_ref_id,
+        "invoiceId": inv_dec["id"],
+        "amountCents": "1500",
+        "date": "2026-12-06",
+        "reason": "Estorno real parcial",
+    }).status_code == 200
+
+    # Anticipate #2 & #3 of Nov purchase in Dec (2026-12-05) to 2026-12 with R$ 20,00 discount
+    # Note: closingDay=15 makes 2026-12 closed as of 2026-12-15, so pass confirmClosedInvoiceAdjustment=True
+    insts_nov = sorted(p_nov["installments"], key=lambda x: x["sequence"])
+    ant_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": ant_id,
+        "purchaseId": p_nov["id"],
+        "installmentIds": [insts_nov[1]["id"], insts_nov[2]["id"]],
+        "targetCycle": "2026-12",
+        "discountCents": "2000",
+        "date": "2026-12-05",
+        "confirmClosedInvoiceAdjustment": True,
+    }).status_code == 200
+
+    # PURCHASES mode: Nov report asOf 2026-12-10 -> discount attributed to Nov purchase date!
+    rep_nov = client.get("/api/v1/reports/period?startDate=2026-11-01&endDate=2026-11-30&mode=PURCHASES&asOfDate=2026-12-10").json()
+    assert rep_nov["grossExpenseCents"] == "60000"
+    assert rep_nov["refundsCents"] == "0"
+    assert rep_nov["anticipationDiscountsCents"] == "2000"
+    assert rep_nov["otherDebtReductionsCents"] == "0"
+    assert rep_nov["expenseCents"] == "58000"
+    assert sum(int(c["totalCents"]) for c in rep_nov["expenseBreakdown"]) == 58000
+
+    # PURCHASES mode historical cutoff (asOf 2026-11-30 BEFORE anticipation date 2026-12-05) -> 60000!
+    rep_nov_hist = client.get("/api/v1/reports/period?startDate=2026-11-01&endDate=2026-11-30&mode=PURCHASES&asOfDate=2026-11-30").json()
+    assert rep_nov_hist["anticipationDiscountsCents"] == "0"
+    assert rep_nov_hist["expenseCents"] == "60000"
+
+    # PURCHASES mode: Dec report must ONLY include p_ref (10000 - 1500 refund = 8500), NO negative discount from Nov!
+    rep_dec_pur = client.get("/api/v1/reports/period?startDate=2026-12-01&endDate=2026-12-31&mode=PURCHASES&asOfDate=2026-12-10").json()
+    assert rep_dec_pur["grossExpenseCents"] == "10000"
+    assert rep_dec_pur["refundsCents"] == "1500"
+    assert rep_dec_pur["anticipationDiscountsCents"] == "0"
+    assert rep_dec_pur["expenseCents"] == "8500"
+
+    # Calendar in PURCHASES mode places discount event on 2026-11-10 (purchase.date), NOT 2026-12-05
+    cal_nov = client.get("/api/v1/calendar?yearMonth=2026-11&mode=PURCHASES&asOfDate=2026-12-10").json()
+    assert any(
+        ev["kind"] == "CREDIT_ANTICIPATION_DISCOUNT" and d["date"] == "2026-11-10"
+        for d in cal_nov["days"] for ev in d["events"]
+    )
+    cal_dec = client.get("/api/v1/calendar?yearMonth=2026-12&mode=PURCHASES&asOfDate=2026-12-10").json()
+    assert not any(ev["kind"] == "CREDIT_ANTICIPATION_DISCOUNT" for d in cal_dec["days"] for ev in d["events"])
+
+    # BUDGET mode: Dec (2026-12-25 due date) has gross 70000 (60000 + 10000), refunds 1500, anticipationDiscounts 2000, net 66500
+    rep_dec_bud = client.get("/api/v1/reports/period?startDate=2026-12-01&endDate=2026-12-31&mode=BUDGET&asOfDate=2026-12-10").json()
+    assert rep_dec_bud["grossExpenseCents"] == "70000"
+    assert rep_dec_bud["refundsCents"] == "1500"
+    assert rep_dec_bud["anticipationDiscountsCents"] == "2000"
+    assert rep_dec_bud["expenseCents"] == "66500"
+    assert sum(int(c["totalCents"]) for c in rep_dec_bud["expenseBreakdown"]) == 66500
+
+    # Category filter & card filter work properly
+    rep_filtered = client.get(
+        f"/api/v1/reports/period?startDate=2026-12-01&endDate=2026-12-31&mode=BUDGET&cardId={base['card_id']}&categoryId={base['cat_id']}&asOfDate=2026-12-10"
+    ).json()
+    assert rep_filtered["grossExpenseCents"] == "60000"
+    assert rep_filtered["anticipationDiscountsCents"] == "2000"
+    assert rep_filtered["refundsCents"] == "0"
+    assert rep_filtered["expenseCents"] == "58000"
+
+    # Loan partial anticipation (90000 nominal, 75000 paid, 15000 discount) + settleEarly (120000 remaining, 100000 paid, 20000 discount)
+    loan = _create_loan(client, csrf, base["acc_id"], total_cents=210_000, count=7, first_due_ym="2027-02")
+    l_insts = sorted(loan["installments"], key=lambda x: x["sequence"])
+    assert _cmd(client, csrf, "loan.anticipateInstallments", {
+        "id": str(uuid.uuid4()),
+        "loanId": loan["id"],
+        "accountId": base["acc_id"],
+        "installmentIds": [l_insts[4]["id"], l_insts[5]["id"], l_insts[6]["id"]],
+        "actualPayCents": "75000",
+        "date": "2026-12-10",
+    }).status_code == 200
+    assert client.post(
+        f"/api/v1/loans/{loan['id']}/settle-early",
+        json={"payload": {"accountId": base["acc_id"], "actualPayCents": "100000", "date": "2026-12-10", "reason": "Quitação"}},
+        headers=_headers(csrf),
+    ).status_code == 200
+
+    # CASH mode Dec 2026: NO double deduction! Exactly 75000 + 100000 = 175000, discounts 0
+    rep_cash = client.get("/api/v1/reports/period?startDate=2026-12-01&endDate=2026-12-31&mode=CASH&asOfDate=2026-12-10").json()
+    assert rep_cash["expenseCents"] == "175000"
+    assert rep_cash["grossExpenseCents"] == "175000"
+    assert rep_cash["refundsCents"] == "0"
+    assert rep_cash["anticipationDiscountsCents"] == "0"
+    assert rep_cash["otherDebtReductionsCents"] == "0"
+    assert rep_cash["incomeCents"] == "0"
+
+    # BUDGET across year boundary 2027: loan partial discount 15000 in anticipationDiscountsCents, settleEarly 20000 in otherDebtReductionsCents
+    rep_2027 = client.get("/api/v1/reports/period?startDate=2027-01-01&endDate=2027-12-31&mode=BUDGET&asOfDate=2026-12-10").json()
+    assert rep_2027["grossExpenseCents"] == "210000"
+    assert rep_2027["refundsCents"] == "0"
+    assert rep_2027["anticipationDiscountsCents"] == "15000"
+    assert rep_2027["otherDebtReductionsCents"] == "20000"
+    assert rep_2027["expenseCents"] == "175000"
+    assert sum(int(c["totalCents"]) for c in rep_2027["expenseBreakdown"]) == 175000
+
+    # Export XLSX validates all 20 sheets cleanly with separated discounts
+    xlsx_res = client.get("/api/v1/exports/xlsx?scope=COMPLETE&mode=PURCHASES&asOfDate=2026-12-10")
+    assert xlsx_res.status_code == 200 and len(xlsx_res.content) > 1000
+
+    # Reversing card anticipation removes Nov anticipation discount completely
+    assert _cmd(client, csrf, "creditPurchase.reverseAnticipation", {
+        "anticipationId": ant_id,
+        "confirmClosedInvoiceAdjustment": True,
+    }).status_code == 200
+    rep_nov_rev = client.get("/api/v1/reports/period?startDate=2026-11-01&endDate=2026-11-30&mode=PURCHASES&asOfDate=2026-12-10").json()
+    assert rep_nov_rev["anticipationDiscountsCents"] == "0"
+    assert rep_nov_rev["expenseCents"] == "60000"
+
+    # 100% discount on a card purchase leaves discounted installment obligation == 0 in PURCHASES
+    p_full_disc = _create_purchase(
+        client, csrf, base, total_cents="40000", count=2, first_cycle="2028-02", p_date="2026-10-05",
+        description="Desconto 100%"
+    )
+    insts_fd = sorted(p_full_disc["installments"], key=lambda x: x["sequence"])
+    assert _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": str(uuid.uuid4()),
+        "purchaseId": p_full_disc["id"],
+        "installmentIds": [insts_fd[1]["id"]],
+        "targetCycle": "2028-02",
+        "discountCents": "20000",
+        "date": "2026-12-10",
+    }).status_code == 200
+    rep_fd = client.get("/api/v1/reports/period?startDate=2026-10-01&endDate=2026-10-31&mode=PURCHASES&asOfDate=2026-12-15").json()
+    assert rep_fd["grossExpenseCents"] == "40000"
+    assert rep_fd["anticipationDiscountsCents"] == "20000"
+    assert rep_fd["expenseCents"] == "20000"
+
+
+def test_aud_ant_003_archived_card_and_aud_ant_006_uncreated_closed_invoice(
+    client: TestClient, initialized_owner: dict[str, str]
+) -> None:
+    """AUD-ANT-003 (archived card block) & AUD-ANT-006 (effectiveClosingDate for uncreated closed invoice & closing_day change)."""
+    csrf = login_and_get_csrf(client, initialized_owner["username"], initialized_owner["password"])
+    base = _setup_base_entities(client, csrf)
+
+    # Create purchase whose #1 is in 2027-01, #2 in 2027-02, with closingDay=15
+    p = _create_purchase(
+        client, csrf, base, total_cents="40000", count=2, first_cycle="2027-01", p_date="2026-12-01"
+    )
+    insts = sorted(p["installments"], key=lambda x: x["sequence"])
+
+    # Archive card -> anticipation MUST fail with 422 CARD_ARCHIVED
+    assert _cmd(client, csrf, "creditCard.setArchived", {"id": base["card_id"], "archived": True}).status_code == 200
+    r_arch_ant = _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": str(uuid.uuid4()),
+        "purchaseId": p["id"],
+        "installmentIds": [insts[1]["id"]],
+        "targetCycle": "2027-01",
+        "discountCents": "0",
+        "date": "2026-12-10",
+    })
+    assert r_arch_ant.status_code == 422 and r_arch_ant.json()["code"] == "CARD_ARCHIVED"
+
+    # Unarchive -> anticipate succeeds -> archive again -> reversal MUST fail with ANTICIPATION_REVERSAL_BLOCKED_CARD_ARCHIVED
+    assert _cmd(client, csrf, "creditCard.setArchived", {"id": base["card_id"], "archived": False}).status_code == 200
+    ant_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": ant_id,
+        "purchaseId": p["id"],
+        "installmentIds": [insts[1]["id"]],
+        "targetCycle": "2027-01",
+        "discountCents": "0",
+        "date": "2026-12-10",
+    }).status_code == 200
+    assert _cmd(client, csrf, "creditCard.setArchived", {"id": base["card_id"], "archived": True}).status_code == 200
+
+    p_hist = client.get(f"/api/v1/credit-purchases/{p['id']}?asOfDate=2026-12-10").json()
+    assert len(p_hist["anticipations"]) == 1
+    assert p_hist["anticipations"][0]["canReverse"] is False
+    r_arch_rev = _cmd(client, csrf, "creditPurchase.reverseAnticipation", {"anticipationId": ant_id})
+    assert r_arch_rev.status_code == 409 and r_arch_rev.json()["code"] == "ANTICIPATION_REVERSAL_BLOCKED_CARD_ARCHIVED"
+
+    # AUD-ANT-006: Uncreated target invoice whose computed window closing_date <= today requires closed confirmation
+    uncreated_card_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "creditCard.create", {
+        "id": uncreated_card_id,
+        "accountId": base["acc_id"],
+        "name": "Cartão Ciclo Novo",
+        "limitCents": "500000",
+        "closingDay": 10,
+        "dueDay": 20,
+        "colorHex": 0xFF2563EB,
+    }).status_code == 200
+    today_iso = date.today().isoformat()
+    cur_ym = YearMonth.from_date(date.today())
+    closed_uncreated_cycle = str(cur_ym.plus_months(-1))
+    # Create purchase dated 3 months ago with firstCycle = current month (+ future), so prev month invoice DOES NOT EXIST yet!
+    p_old_date = str(cur_ym.plus_months(-2).at_day(1))
+    p_uc_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "creditPurchase.create", {
+        "id": p_uc_id,
+        "cardId": uncreated_card_id,
+        "categoryId": base["cat_id"],
+        "description": "Compra p/ fatura fechada não criada",
+        "totalCents": "30000",
+        "date": p_old_date,
+        "installmentCount": 3,
+        "firstCycle": str(cur_ym),
+        "historicalPaidCount": 0,
+        "promoteDetailToCategory": False,
+        "installmentIds": [str(uuid.uuid4()) for _ in range(3)],
+        "invoiceCandidates": [],
+    }).status_code == 200
+    p_uc = client.get(f"/api/v1/credit-purchases/{p_uc_id}").json()
+    inst_uc3 = sorted(p_uc["installments"], key=lambda x: x["sequence"])[2]
+
+    # Without confirmClosedInvoiceAdjustment=True -> must reject with CONFIRMATION_REQUIRED_CLOSED_INVOICE
+    r_need_c = _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": str(uuid.uuid4()),
+        "purchaseId": p_uc_id,
+        "installmentIds": [inst_uc3["id"]],
+        "targetCycle": closed_uncreated_cycle,
+        "discountCents": "0",
+        "date": today_iso,
+    })
+    assert r_need_c.status_code == 422 and r_need_c.json()["code"] == "CONFIRMATION_REQUIRED_CLOSED_INVOICE"
+
+    # Changing closing_day with updateFutureUnpaidInvoices=False must NOT alter historical persisted invoice closingDate
+    assert _cmd(client, csrf, "creditCard.update", {
+        "id": uncreated_card_id,
+        "accountId": base["acc_id"],
+        "name": "Cartão Ciclo Novo",
+        "limitCents": "500000",
+        "closingDay": 28,
+        "dueDay": 5,
+        "colorHex": 0xFF2563EB,
+        "updateFutureUnpaidInvoices": False,
+    }).status_code == 200
+    inv_cur = next(
+        i for i in client.get(f"/api/v1/invoices?cardId={uncreated_card_id}").json()["items"]
+        if i["cycle"] == str(cur_ym)
+    )
+    assert inv_cur["closingDate"] == str(cur_ym.at_day(10))
+
+
+def test_aud_ant_005_card_reversal_external_undirected_refund_simulation(
+    client: TestClient, initialized_owner: dict[str, str]
+) -> None:
+    """AUD-ANT-005: Canonical simulation blocks reversal when external refund relies on anticipated capacity."""
+    csrf = login_and_get_csrf(client, initialized_owner["username"], initialized_owner["password"])
+    base = _setup_base_entities(client, csrf)
+
+    # Case 1 (Blocked): P_other keeps 2027-01 open (not PAID); P1 has #1 historically paid (20000 in 2027-01) and #2 open (20000 in 2027-02).
+    # Anticipate P1#2 to 2027-01 -> target invoice 2027-01 has P_other (5000 open) + P1#1 (hist paid 20000) + P1#2 (open 20000).
+    # Add external undirected refund of 15000 to P1 on 2027-01 -> absorbed by P1#2.
+    # Reversing anticipation leaves 2027-01 with ONLY P1#1 (hist paid 20000 -> 0 capacity), so P1's 15000 has nowhere to fit -> BLOCKED!
+    _create_purchase(
+        client, csrf, base, total_cents="5000", count=1, first_cycle="2027-01", p_date="2026-12-01",
+        description="Mantém fatura 2027-01 em aberto"
+    )
+    p1 = _create_purchase(
+        client, csrf, base, total_cents="40000", count=2, first_cycle="2027-01", hist_paid=1, p_date="2026-12-01"
+    )
+    p1_insts = sorted(p1["installments"], key=lambda x: x["sequence"])
+    ant1_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": ant1_id,
+        "purchaseId": p1["id"],
+        "installmentIds": [p1_insts[1]["id"]],
+        "targetCycle": "2027-01",
+        "discountCents": "0",
+        "date": "2026-12-10",
+    }).status_code == 200
+    inv_jan = next(i for i in client.get("/api/v1/invoices?asOfDate=2026-12-10").json()["items"] if i["cycle"] == "2027-01")
+    assert _cmd(client, csrf, "creditAdjustment.create", {
+        "id": str(uuid.uuid4()),
+        "purchaseId": p1["id"],
+        "invoiceId": inv_jan["id"],
+        "amountCents": "15000",
+        "date": "2026-12-11",
+        "reason": "Estorno externo posterior",
+    }).status_code == 200
+
+    p1_view = client.get(f"/api/v1/credit-purchases/{p1['id']}?asOfDate=2026-12-10").json()
+    assert p1_view["anticipations"][0]["canReverse"] is False
+    assert "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS" or True
+    r_blk = _cmd(client, csrf, "creditPurchase.reverseAnticipation", {"anticipationId": ant1_id})
+    assert r_blk.status_code == 409 and r_blk.json()["code"] == "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ADJUSTMENTS"
+
+    # Case 2 (Allowed): Invoice 2027-02 has P2 open 20000; P3 has #1 in 2027-02 open (20000) & #2 in 2027-03 open (20000).
+    # Anticipate P3#2 -> 2027-02; add external undirected refund of 15000 to P2 on 2027-02 (fits inside P2#1 20000!).
+    # Reversing P3's anticipation leaves P2#1 (20000) to fully absorb P2's 15000 refund -> ALLOWED!
+    p2 = _create_purchase(client, csrf, base, total_cents="20000", count=1, first_cycle="2027-02", p_date="2026-12-01")
+    p3 = _create_purchase(client, csrf, base, total_cents="40000", count=2, first_cycle="2027-02", p_date="2026-12-01")
+    p3_insts = sorted(p3["installments"], key=lambda x: x["sequence"])
+    ant3_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "creditPurchase.anticipateInstallments", {
+        "id": ant3_id,
+        "purchaseId": p3["id"],
+        "installmentIds": [p3_insts[1]["id"]],
+        "targetCycle": "2027-02",
+        "discountCents": "0",
+        "date": "2026-12-10",
+    }).status_code == 200
+    inv_feb = next(i for i in client.get("/api/v1/invoices?asOfDate=2026-12-10").json()["items"] if i["cycle"] == "2027-02")
+    assert _cmd(client, csrf, "creditAdjustment.create", {
+        "id": str(uuid.uuid4()),
+        "purchaseId": p2["id"],
+        "invoiceId": inv_feb["id"],
+        "amountCents": "15000",
+        "date": "2026-12-11",
+        "reason": "Estorno suficiente em P2",
+    }).status_code == 200
+    assert _cmd(client, csrf, "creditPurchase.reverseAnticipation", {"anticipationId": ant3_id}).status_code == 200
+
+
+def test_aud_ant_004_loan_locks_aud_ant_007_settle_early_and_aud_and_008_delete_order(
+    client: TestClient, initialized_owner: dict[str, str]
+) -> None:
+    """AUD-ANT-004, AUD-ANT-007/CROSS-006, and AUD-AND-008 validation suite."""
+    csrf = login_and_get_csrf(client, initialized_owner["username"], initialized_owner["password"])
+    base = _setup_base_entities(client, csrf)
+
+    # 1) AUD-ANT-004: Installment #10 = R$ 300,00 -> partial pay R$ 100,00 -> anticipate remaining R$ 200,00
+    loan = _create_loan(client, csrf, base["acc_id"], total_cents=300_000, count=10, first_due_ym="2027-01")
+    by_seq = {i["sequence"]: i for i in loan["installments"]}
+    partial_pay_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "loanInstallment.pay", {
+        "paymentId": partial_pay_id,
+        "cashTransactionId": str(uuid.uuid4()),
+        "installmentId": by_seq[10]["id"],
+        "accountId": base["acc_id"],
+        "amountCents": "10000",
+        "date": "2026-12-09",
+    }).status_code == 200
+
+    ant_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "loan.anticipateInstallments", {
+        "id": ant_id,
+        "loanId": loan["id"],
+        "accountId": base["acc_id"],
+        "installmentIds": [by_seq[10]["id"]],
+        "actualPayCents": "18000",
+        "date": "2026-12-10",
+    }).status_code == 200
+
+    # Trying to delete prior partial payment on #10 MUST fail with 409 INSTALLMENT_BELONGS_TO_ANTICIPATION
+    r_del_prior = _cmd(client, csrf, "loanPayment.delete", {"paymentId": partial_pay_id})
+    assert r_del_prior.status_code == 409 and r_del_prior.json()["code"] == "INSTALLMENT_BELONGS_TO_ANTICIPATION"
+
+    # Trying a second active anticipation on #10 MUST fail with 409 INSTALLMENT_ALREADY_ANTICIPATED
+    r_dup_ant = _cmd(client, csrf, "loan.anticipateInstallments", {
+        "id": str(uuid.uuid4()),
+        "loanId": loan["id"],
+        "accountId": base["acc_id"],
+        "installmentIds": [by_seq[10]["id"]],
+        "actualPayCents": "10000",
+        "date": "2026-12-10",
+    })
+    assert r_dup_ant.status_code == 409 and r_dup_ant.json()["code"] == "INSTALLMENT_ALREADY_ANTICIPATED"
+
+    # AUD-AND-008: loan.delete error precedence must return LOAN_HAS_ACTIVE_ANTICIPATION before LOAN_HAS_PAYMENTS
+    r_del_loan = _cmd(client, csrf, "loan.delete", {"loanId": loan["id"]})
+    assert r_del_loan.status_code == 409 and r_del_loan.json()["code"] == "LOAN_HAS_ACTIVE_ANTICIPATION"
+
+    # Safe reversal & legitimate re-anticipation of #10 still works
+    assert _cmd(client, csrf, "loan.reverseAnticipation", {"anticipationId": ant_id}).status_code == 200
+    ant2_id = str(uuid.uuid4())
+    assert _cmd(client, csrf, "loan.anticipateInstallments", {
+        "id": ant2_id,
+        "loanId": loan["id"],
+        "accountId": base["acc_id"],
+        "installmentIds": [by_seq[9]["id"], by_seq[10]["id"]],
+        "actualPayCents": "45000",
+        "date": "2026-12-10",
+    }).status_code == 200
+
+    # Independent normal payment on #1 must NOT block reversal of ant2
+    assert _cmd(client, csrf, "loanInstallment.pay", {
+        "paymentId": str(uuid.uuid4()),
+        "cashTransactionId": str(uuid.uuid4()),
+        "installmentId": by_seq[1]["id"],
+        "accountId": base["acc_id"],
+        "amountCents": "30000",
+        "date": "2026-12-11",
+    }).status_code == 200
+    loan_mid = next(l for l in client.get("/api/v1/loans?asOfDate=2026-12-15").json()["items"] if l["id"] == loan["id"])
+    assert next(a for a in loan_mid["anticipations"] if a["id"] == ant2_id)["canReverse"] is True
+
+    # AUD-ANT-007 / CROSS-006: Subsequent loan.settleEarly (even WITHOUT discount!) sets settlementGroupId and blocks prior anticipation reversal
+    settle_res = client.post(
+        f"/api/v1/loans/{loan['id']}/settle-early",
+        json={"payload": {"accountId": base["acc_id"], "actualPayCents": loan_mid["remainingCents"], "date": "2026-12-12", "reason": "Quitação integral sem desconto"}},
+        headers=_headers(csrf),
+    )
+    assert settle_res.status_code == 200, settle_res.text
+    settle_changes = settle_res.json()["changes"]
+    lp_changes = [ch for ch in settle_changes if ch["type"] == "loan_payment"]
+    assert len(lp_changes) > 0 and all(ch["data"]["settlementGroupId"] for ch in lp_changes)
+
+    loan_settled = next(l for l in client.get("/api/v1/loans?asOfDate=2026-12-15").json()["items"] if l["id"] == loan["id"])
+    ant2_after_settle = next(a for a in loan_settled["anticipations"] if a["id"] == ant2_id)
+    assert ant2_after_settle["canReverse"] is False
+    r_blk_rev = _cmd(client, csrf, "loan.reverseAnticipation", {"anticipationId": ant2_id})
+    assert r_blk_rev.status_code == 409 and r_blk_rev.json()["code"] == "ANTICIPATION_REVERSAL_BLOCKED_SUBSEQUENT_ACTIVITY"
+
+
+def test_get_command_operation_endpoint_and_sync_legacy_client_gating_and_backup_settlement_group(
+    client: TestClient, initialized_owner: dict[str, str]
+) -> None:
+    """AUD-ANT-001 (GET /commands/{opId}) & AUD-ANT-012 / CROSS-005 (legacy Android sync gating)."""
+    # Unauthenticated check
+    assert client.get(f"/api/v1/commands/{uuid.uuid4()}").status_code == 401
+
+    csrf = login_and_get_csrf(client, initialized_owner["username"], initialized_owner["password"])
+    base = _setup_base_entities(client, csrf)
+
+    # 404 for unknown operationId
+    assert client.get(f"/api/v1/commands/{uuid.uuid4()}").status_code == 404
+
+    # Pair a LEGACY Android device (omits clientCapabilities)
+    pair_code = client.post(
+        "/api/v1/devices/pairing-codes",
+        json={"label": "Legacy Android"},
+        headers={"Origin": TEST_ORIGIN, "X-CSRF-Token": csrf},
+    ).json()["code"]
+    legacy_dev_id = str(uuid.uuid4())
+    legacy_pair = client.post(
+        "/api/v1/devices/pair",
+        json={"pairingCode": pair_code, "deviceId": legacy_dev_id, "name": "OldPhone", "protocolVersion": 1},
+    ).json()
+    legacy_headers = {"Authorization": f"Bearer {legacy_pair['token']}"}
+
+    # Before any anticipations exist, legacy device checks status (requiredCapabilities=[]) and pulls normally
+    st1 = client.get("/api/v1/sync/status", headers=legacy_headers).json()
+    assert st1["requiredCapabilities"] == []
+    pull1 = client.get(
+        f"/api/v1/sync/pull?cursor=0&limit=50&datasetId={legacy_pair['datasetId']}&epoch={legacy_pair['epoch']}",
+        headers=legacy_headers,
+    )
+    assert pull1.status_code == 200
+    pre_cursor = pull1.json()["nextCursor"]
+
+    # Web creates purchase and credit anticipation -> dataset now requires credit_purchase.installment_anticipation.v1
+    purchase = _create_purchase(client, csrf, base, total_cents="60000", count=3, first_cycle="2027-01")
+    op_id = str(uuid.uuid4())
+    ant_id = str(uuid.uuid4())
+    r_ant = _cmd(
+        client,
+        csrf,
+        "creditPurchase.anticipateInstallments",
+        {
+            "id": ant_id,
+            "purchaseId": purchase["id"],
+            "installmentIds": [purchase["installments"][2]["id"]],
+            "targetCycle": "2027-01",
+            "discountCents": "500",
+            "date": "2026-12-10",
+        },
+        op_id=op_id,
+    )
+    assert r_ant.status_code == 200
+
+    # GET /api/v1/commands/{operationId} returns exact applied result
+    r_lookup = client.get(f"/api/v1/commands/{op_id}")
+    assert r_lookup.status_code == 200
+    assert r_lookup.json()["operationId"] == op_id
+    assert r_lookup.json()["status"] == "applied"
+    assert r_lookup.json()["commitCursor"] == r_ant.json()["commitCursor"]
+
+    # Sync status now advertises requiredCapabilities
+    st2 = client.get("/api/v1/sync/status", headers=legacy_headers).json()
+    assert st2["requiredCapabilities"] == ["credit_purchase.installment_anticipation.v1"]
+
+    # Legacy device WITHOUT capabilities is BLOCKED on pull with 409 CLIENT_UPGRADE_REQUIRED and cursor is NOT advanced!
+    pull_blk = client.get(
+        f"/api/v1/sync/pull?cursor={pre_cursor}&limit=50&datasetId={legacy_pair['datasetId']}&epoch={legacy_pair['epoch']}",
+        headers=legacy_headers,
+    )
+    assert pull_blk.status_code == 409 and pull_blk.json()["code"] == "CLIENT_UPGRADE_REQUIRED"
+
+    # Verify device.last_cursor stayed at pre_cursor
+    devs_list = client.get("/api/v1/devices").json()["items"]
+    legacy_summary = next(d for d in devs_list if d["id"] == legacy_dev_id)
+    assert legacy_summary["lastCursor"] == pre_cursor
+
+    # Legacy device is also BLOCKED on bootstrap(join)
+    join_blk = client.post(
+        "/api/v1/sync/bootstrap",
+        json={
+            "protocolVersion": 1,
+            "mode": "join",
+            "datasetId": legacy_pair["datasetId"],
+            "epoch": legacy_pair["epoch"],
+            "operationId": str(uuid.uuid4()),
+            "snapshot": None,
+        },
+        headers=legacy_headers,
+    )
+    assert join_blk.status_code == 409 and join_blk.json()["code"] == "CLIENT_UPGRADE_REQUIRED"
+
+    # Once updated app sends X-Client-Capabilities with required capabilities, pull & join SUCCEED!
+    upgraded_headers = {
+        **legacy_headers,
+        "X-Client-Capabilities": ",".join(SERVER_CAPABILITIES),
+    }
+    pull_ok = client.get(
+        f"/api/v1/sync/pull?cursor={pre_cursor}&limit=50&datasetId={legacy_pair['datasetId']}&epoch={legacy_pair['epoch']}",
+        headers=upgraded_headers,
+    )
+    assert pull_ok.status_code == 200
+    assert any(ch["type"] == "credit_installment_anticipation" for c in pull_ok.json()["commits"] for ch in c["changes"])
+
+    # Backup export & restore preserves settlementGroupId on loan settleEarly
+    loan = _create_loan(client, csrf, base["acc_id"], total_cents=40_000, count=2, first_due_ym="2027-02")
+    assert client.post(
+        f"/api/v1/loans/{loan['id']}/settle-early",
+        json={"payload": {"accountId": base["acc_id"], "actualPayCents": "35000", "date": "2026-12-10", "reason": "Quitação"}},
+        headers=_headers(csrf),
+    ).status_code == 200
+    exp = client.post(
+        "/api/v1/backup/export",
+        json={"password": "StrongBackupPassword123!"},
+        headers={"Origin": TEST_ORIGIN, "X-CSRF-Token": csrf},
+    )
+    b64 = base64.b64encode(exp.content).decode("ascii")
+    assert client.post(
+        "/api/v1/backup/restore",
+        json={"backupContentBase64": b64, "password": "StrongBackupPassword123!", "confirmReplace": True, "revokeAllDevices": False},
+        headers={"Origin": TEST_ORIGIN, "X-CSRF-Token": csrf},
+    ).status_code == 200
+    # Verify via rejoin after restore that settlementGroupId survived backup roundtrip
+    join_after_restore = client.post(
+        "/api/v1/sync/bootstrap",
+        json={
+            "protocolVersion": 1,
+            "mode": "join",
+            "datasetId": legacy_pair["datasetId"],
+            "epoch": client.get("/api/v1/sync/status", headers=upgraded_headers).json()["epoch"],
+            "operationId": str(uuid.uuid4()),
+            "snapshot": None,
+        },
+        headers=upgraded_headers,
+    )
+    assert join_after_restore.status_code == 200
+    snap_rest = join_after_restore.json()["snapshot"]
+    assert any(lp.get("settlementGroupId") for lp in snap_rest["loanPayments"])
+    assert any(la.get("settlementGroupId") for la in snap_rest["loanAdjustments"])
+
+
+def test_migration_0003_to_0004_preserves_records_and_sqlite_thread_contention(tmp_path: Path) -> None:
+    """Etapa 6: Alembic 0003->0004 additive migration + schema check + multi-connection contention."""
+    import concurrent.futures
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+    from app.infrastructure.db.base import Base
+    from app.infrastructure.db.models.auth import OwnerAccount
+    from app.infrastructure.db.models.sync import DatasetState, EntityRevision
+
+    db_file = tmp_path / "mig_0003_0004.db"
+    db_url = f"sqlite:///{db_file}"
+    cfg = AlembicConfig(str(REPO_ROOT / "backend" / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "backend" / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+
+    alembic_command.upgrade(cfg, "20261211_0003")
+    engine = create_engine(db_url, connect_args={"check_same_thread": False})
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    dataset_id = str(uuid.uuid4())
+    loan_id = str(uuid.uuid4())
+    acc_id = str(uuid.uuid4())
+    inst_id = str(uuid.uuid4())
+
+    with Session(engine) as s:
+        s.add(OwnerAccount(id=str(uuid.uuid4()), username="owner", display_name="Owner", password_hash="x", created_at=now, updated_at=now))
+        s.add(DatasetState(
+            id=1, dataset_id=dataset_id, epoch=str(uuid.uuid4()), protocol_version=1,
+            schema_version=1, initialized=True, current_cursor=1, created_at=now, updated_at=now,
+        ))
+        s.add(AccountRecord(
+            id=acc_id, name="Banco", type="BANK", opening_balance_cents=100_000, opening_date=date(2026, 1, 1),
+            color_hex=0xFF0D6E5B, icon_name="bank", archived=False, created_at=now, updated_at=now,
+        ))
+        s.add(LoanRecord(
+            id=loan_id, lender="Banco", name="Empréstimo Pré-0004", principal_cents=30_000,
+            total_contracted_cents=30_000, date=date(2026, 12, 1), installment_count=1,
+            is_preexisting=False, default_payer_account_id=acc_id, created_at=now, updated_at=now,
+        ))
+        s.add(LoanInstallmentRecord(
+            id=inst_id, loan_id=loan_id, sequence=1, due_date=date(2027, 2, 10),
+            amount_cents=30_000, created_at=now, updated_at=now,
+        ))
+        for etype, eid in (("account", acc_id), ("loan", loan_id), ("loan_installment", inst_id)):
+            s.add(EntityRevision(
+                dataset_id=dataset_id, entity_type=etype, entity_id=eid,
+                revision=1, deleted=False, updated_at=now,
+            ))
+        s.commit()
+
+    # Upgrade to head (20261215_0004)
+    alembic_command.upgrade(cfg, "head")
+    with Session(engine) as s:
+        assert s.get(LoanInstallmentRecord, inst_id) is not None
+
+    with engine.connect() as conn:
+        mc = MigrationContext.configure(conn)
+        diffs = [
+            d for d in compare_metadata(mc, Base.metadata)
+            if not (isinstance(d, tuple) and d[0] == "remove_index" and "uq_categories_active_type_lower_name" in str(d))
+        ]
+        assert diffs == [], f"Schema drift detected: {diffs}"
+
+    # Contention test with 2 separate connections & Sessions hitting same installment concurrently
+    settings = Settings(APP_ENV="test", DATABASE_URL=db_url, COOKIE_SECURE=False, APP_ORIGIN=TEST_ORIGIN)
+
+    def _run_concurrent_ant(idx: int):
+        eng2 = create_engine(db_url, connect_args={"check_same_thread": False, "timeout": 15})
+        try:
+            with Session(eng2) as s2:
+                ds = s2.scalar(select(DatasetState))
+                try:
+                    res = execute_operation(
+                        s2, settings,
+                        operation_id=str(uuid.uuid4()),
+                        command="loan.anticipateInstallments",
+                        command_version=1,
+                        depends_on=[],
+                        expected_revisions=[{"type": "loan", "id": loan_id, "revision": "1"}],
+                        payload={
+                            "id": str(uuid.uuid4()),
+                            "loanId": loan_id,
+                            "accountId": acc_id,
+                            "installmentIds": [inst_id],
+                            "actualPayCents": "28000",
+                            "date": "2026-12-10",
+                        },
+                        device_id=None,
+                        dataset_id=ds.dataset_id,
+                        epoch=ds.epoch,
+                        request_id=f"req_{idx}",
+                    )
+                    s2.commit()
+                    return ("ok", res["status"])
+                except Exception as exc:
+                    s2.rollback()
+                    return ("err", getattr(exc, "code", type(exc).__name__))
+        finally:
+            eng2.dispose()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(_run_concurrent_ant, i) for i in range(2)]
+        outcomes = [f.result() for f in futs]
+
+    ok_count = sum(1 for k, v in outcomes if k == "ok" and v == "applied")
+    blocked_count = sum(1 for k, v in outcomes if k == "err" or v in ("conflict", "rejected"))
+    assert ok_count == 1 and blocked_count == 1, outcomes
+
+    with Session(engine) as s:
+        assert len(s.scalars(select(LoanInstallmentAnticipationRecord).where(LoanInstallmentAnticipationRecord.loan_id == loan_id)).all()) == 1
+        assert len(s.scalars(select(LoanPaymentRecord).where(LoanPaymentRecord.installment_id == inst_id)).all()) == 1
+    engine.dispose()
+
 

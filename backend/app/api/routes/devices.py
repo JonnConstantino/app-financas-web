@@ -154,6 +154,7 @@ def post_pair_device(
         name=payload.name,
         platform=payload.platform,
         protocol_version=payload.protocolVersion,
+        client_capabilities=payload.clientCapabilities,
     )
     return PairDeviceResponse(
         deviceId=device.id,

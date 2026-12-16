@@ -139,7 +139,16 @@ export function DashboardPage() {
             <KpiCard
               label="Despesas líquidas"
               value={formatCentsBrl(data.report.expenseCents, hideValues)}
-              sublabel={`Bruto: ${formatCentsBrl(data.report.grossExpenseCents, hideValues)} · Estornos: ${formatCentsBrl(data.report.refundsCents, hideValues)}`}
+              sublabel={[
+                `Bruto: ${formatCentsBrl(data.report.grossExpenseCents, hideValues)}`,
+                `Estornos: ${formatCentsBrl(data.report.refundsCents, hideValues)}`,
+                ...(parseCentsBigInt(data.report.anticipationDiscountsCents ?? "0") > 0n
+                  ? [`Desc. antecipação: ${formatCentsBrl(data.report.anticipationDiscountsCents ?? "0", hideValues)}`]
+                  : []),
+                ...(parseCentsBigInt(data.report.otherDebtReductionsCents ?? "0") > 0n
+                  ? [`Reduções dívida: ${formatCentsBrl(data.report.otherDebtReductionsCents ?? "0", hideValues)}`]
+                  : []),
+              ].join(" · ")}
               tone="negative"
             />
             <KpiCard
@@ -161,6 +170,8 @@ export function DashboardPage() {
               incomeCents={data.report.incomeCents}
               expenseCents={data.report.expenseCents}
               refundsCents={data.report.refundsCents}
+              anticipationDiscountsCents={data.report.anticipationDiscountsCents}
+              otherDebtReductionsCents={data.report.otherDebtReductionsCents}
               resultCents={data.report.resultCents}
               hideValues={hideValues}
             />

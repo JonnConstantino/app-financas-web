@@ -74,7 +74,26 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
   const contentType = response.headers.get("content-type") ?? "";
   const isJson = contentType.includes("application/json");
-  const parsed = isJson ? ((await response.json()) as unknown) : null;
+  let parsed: unknown = null;
+  if (isJson) {
+    try {
+      parsed = (await response.json()) as unknown;
+    } catch {
+      throw new ApiError(response.status, {
+        code: "INVALID_RESPONSE",
+        message: "Resposta inválida recebida do servidor.",
+        details: null,
+        requestId: response.headers.get("X-Request-Id") ?? "unknown",
+      });
+    }
+  } else if (response.ok && response.status !== 204) {
+    throw new ApiError(response.status, {
+      code: "INVALID_RESPONSE",
+      message: "Resposta inesperada recebida do servidor.",
+      details: null,
+      requestId: response.headers.get("X-Request-Id") ?? "unknown",
+    });
+  }
 
   if (!response.ok) {
     if (
@@ -134,7 +153,17 @@ export async function apiFetchBlob(
   if (!response.ok) {
     const contentType = response.headers.get("content-type") ?? "";
     if (contentType.includes("application/json")) {
-      const parsed = (await response.json()) as unknown;
+      let parsed: unknown = null;
+      try {
+        parsed = (await response.json()) as unknown;
+      } catch {
+        throw new ApiError(response.status, {
+          code: "INVALID_RESPONSE",
+          message: "Resposta inválida recebida do servidor.",
+          details: null,
+          requestId: response.headers.get("X-Request-Id") ?? "unknown",
+        });
+      }
       if (parsed && typeof parsed === "object" && "code" in parsed && "message" in parsed && "requestId" in parsed) {
         throw new ApiError(response.status, parsed as StructuredErrorBody);
       }

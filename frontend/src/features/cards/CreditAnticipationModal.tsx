@@ -11,7 +11,13 @@ import type {
 } from "../../api/financeApi";
 import { Badge, Modal, btnDanger, btnPrimary, btnSecondary, inputCls, labelCls } from "../../components/ui";
 import {
+  EMPTY_CHANNEL_ENTRY,
+  type IdempotentChannelEntry,
+  type SubmitCommandParams,
+} from "../../lib/idempotentCommand";
+import {
   compareYearMonths,
+  computeCycleWindowIso,
   distributeProportionalCents,
   formatCentsBrl,
   formatDateBr,
@@ -19,18 +25,15 @@ import {
   newClientUuid,
   parseBrlToCentsString,
   parseCentsBigInt,
-  shiftYearMonth,
   todayIsoLocal,
 } from "../../lib/money";
+import {
+  buildTargetCycleOptions,
+  isInstallmentEligibleForAnticipation,
+  type TargetCycleOption,
+} from "./creditAnticipationEligibility";
 
-interface TargetCycleOption {
-  cycle: string;
-  invoice: InvoiceSummaryItem | null;
-  isClosed: boolean;
-  isDisabled: boolean;
-  disabledReason: string | null;
-  currentNetCents: bigint;
-}
+type SubmissionOutcome = "applied" | "conflict" | "business_rejected" | "unknown_outcome" | "blocked";
 
 export function CreditAnticipationModal({
   open,
@@ -40,8 +43,11 @@ export function CreditAnticipationModal({
   initialTab = "anticipate",
   hideValues,
   isPending,
+  getChannelEntry,
+  onSubmitFrozen,
+  onVerifyOrRetry,
+  onDismissChannel,
   onClose,
-  onExecuteCommand,
 }: {
   open: boolean;
   purchase: CreditPurchaseItem | null;
@@ -50,14 +56,11 @@ export function CreditAnticipationModal({
   initialTab?: "anticipate" | "history";
   hideValues: boolean;
   isPending: boolean;
+  getChannelEntry: (scopeKey: string) => IdempotentChannelEntry;
+  onSubmitFrozen: (params: SubmitCommandParams) => Promise<SubmissionOutcome>;
+  onVerifyOrRetry: (scopeKey: string) => Promise<SubmissionOutcome>;
+  onDismissChannel: (scopeKey: string) => void;
   onClose: () => void;
-  onExecuteCommand: (params: {
-    command: string;
-    payload: Record<string, unknown>;
-    revs: ExpectedRevision[];
-    operationId?: string;
-    onSuccess?: () => void;
-  }) => void;
 }) {
   const [activeTab, setActiveTab] = useState<"anticipate" | "history">(initialTab);
   const [targetCycle, setTargetCycle] = useState("");
@@ -68,12 +71,17 @@ export function CreditAnticipationModal({
   const [note, setNote] = useState("");
   const [confirmClosed, setConfirmClosed] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [submitOpId, setSubmitOpId] = useState<string>(() => newClientUuid());
 
   // Reversal confirmation state
   const [reversingAnt, setReversingAnt] = useState<CreditAnticipationRecordItem | null>(null);
   const [reverseReason, setReverseReason] = useState("");
   const [reverseConfirmClosed, setReverseConfirmClosed] = useState(false);
+
+  const anticipateScopeKey = purchase ? `cc-anticipate:${purchase.id}` : "cc-anticipate:none";
+  const anticipateChannel = purchase ? getChannelEntry(anticipateScopeKey) : EMPTY_CHANNEL_ENTRY;
+  const isAnticipateSubmitting = anticipateChannel.status === "submitting";
+  const isAnticipateUnknown = anticipateChannel.status === "unknown_outcome";
+  const isAnticipateLocked = isAnticipateSubmitting || isAnticipateUnknown || isPending;
 
   const orderedInstallments = useMemo(
     () => (purchase ? [...purchase.installments].sort((a, b) => a.sequence - b.sequence) : []),
@@ -90,56 +98,11 @@ export function CreditAnticipationModal({
 
   const todayIso = todayIsoLocal();
 
-  // Compute candidate target cycles: from earliest purchase cycle (or earliest open card invoice >= purchase date) up to max installment cycle - 1
-  const targetOptions = useMemo<TargetCycleOption[]>(() => {
-    if (!purchase || orderedInstallments.length === 0) return [];
-    const maxInstCycle = orderedInstallments.reduce(
-      (max, it) => (compareYearMonths(it.invoiceCycle, max) > 0 ? it.invoiceCycle : max),
-      orderedInstallments[0]!.invoiceCycle,
-    );
-    const earliestPurchaseCycle = purchase.firstCycle;
-    const minCandidate =
-      cardInvoices
-        .filter((inv) => inv.closingDate >= purchase.date && compareYearMonths(inv.cycle, maxInstCycle) < 0)
-        .map((inv) => inv.cycle)
-        .sort(compareYearMonths)[0] ?? earliestPurchaseCycle;
-
-    const startCycle =
-      compareYearMonths(minCandidate, earliestPurchaseCycle) < 0 ? minCandidate : earliestPurchaseCycle;
-
-    const cycles: string[] = [];
-    let cur = startCycle;
-    let safety = 0;
-    while (compareYearMonths(cur, maxInstCycle) < 0 && safety < 130) {
-      cycles.push(cur);
-      cur = shiftYearMonth(cur, 1);
-      safety += 1;
-    }
-
-    return cycles.map((cycle) => {
-      const inv = invoiceByCycle.get(cycle) ?? null;
-      const isPaid = inv?.status === "PAID";
-      const hasCashPayments = inv ? parseCentsBigInt(inv.cashPaidCents) > 0n : false;
-      const isClosed = inv ? inv.closingDate <= todayIso : false;
-      let isDisabled = false;
-      let disabledReason: string | null = null;
-      if (isPaid) {
-        isDisabled = true;
-        disabledReason = "Fatura quitada";
-      } else if (hasCashPayments) {
-        isDisabled = true;
-        disabledReason = "Fatura com pagamento registrado";
-      }
-      return {
-        cycle,
-        invoice: inv,
-        isClosed,
-        isDisabled,
-        disabledReason,
-        currentNetCents: inv ? parseCentsBigInt(inv.netTotalCents) : 0n,
-      };
-    });
-  }, [purchase, orderedInstallments, cardInvoices, invoiceByCycle, todayIso]);
+  // Compute candidate target cycles via shared eligibility logic (AUD-ANT-003 & AUD-ANT-006)
+  const targetOptions = useMemo<TargetCycleOption[]>(
+    () => buildTargetCycleOptions(purchase, card, cardInvoices, todayIso),
+    [purchase, card, cardInvoices, todayIso],
+  );
 
   const defaultTargetCycle = useMemo(() => {
     // Prefer earliest open (unpaid, not closed) cycle; fallback to earliest non-disabled cycle
@@ -150,19 +113,15 @@ export function CreditAnticipationModal({
   }, [targetOptions]);
 
   const isEligibleForTarget = (inst: CreditPurchaseInstallmentItem, cycle: string): boolean => {
-    if (!cycle) return false;
-    if (inst.canAnticipate === false) return false;
-    if (inst.isAnticipated) return false;
-    if (parseCentsBigInt(inst.remainingCents) <= 0n) return false;
-    if (parseCentsBigInt(inst.historicalPaidCents) > 0n || parseCentsBigInt(inst.allocatedPaidCents) > 0n) return false;
-    if (parseCentsBigInt(inst.adjustedCents) > 0n) return false;
-    if (inst.invoiceHasCashPayments) return false;
-    return compareYearMonths(inst.invoiceCycle, cycle) > 0;
+    return isInstallmentEligibleForAnticipation(inst, cycle);
   };
 
   useEffect(() => {
     if (!open || !purchase) return;
     setActiveTab(initialTab);
+    if (anticipateChannel.status === "unknown_outcome" || anticipateChannel.status === "submitting") {
+      return;
+    }
     setTargetCycle(defaultTargetCycle);
     const eligible = orderedInstallments.filter((it) => isEligibleForTarget(it, defaultTargetCycle));
     const initialSelection = new Set(eligible.slice(-Math.min(2, eligible.length)).map((it) => it.id));
@@ -176,7 +135,6 @@ export function CreditAnticipationModal({
     setReversingAnt(null);
     setReverseReason("");
     setReverseConfirmClosed(false);
-    setSubmitOpId(newClientUuid());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, purchase?.id, initialTab]);
 
@@ -195,10 +153,16 @@ export function CreditAnticipationModal({
     [orderedInstallments, selectedIds, targetCycle],
   );
 
+  const clearFeedback = () => {
+    setFormError(null);
+    if (purchase) onDismissChannel(anticipateScopeKey);
+  };
+
   const handleTargetCycleChange = (nextCycle: string) => {
+    if (isAnticipateLocked) return;
     setTargetCycle(nextCycle);
     setConfirmClosed(false);
-    setFormError(null);
+    clearFeedback();
     setSelectedIds((prev) => {
       const next = new Set<string>();
       for (const it of orderedInstallments) {
@@ -211,19 +175,22 @@ export function CreditAnticipationModal({
   };
 
   const selectAllEligible = () => {
-    setFormError(null);
+    if (isAnticipateLocked) return;
+    clearFeedback();
     setSelectedIds(new Set(eligibleForCurrentTarget.map((it) => it.id)));
   };
 
   const selectLastN = (rawCount: string) => {
+    if (isAnticipateLocked) return;
     setLastNInput(rawCount);
-    setFormError(null);
+    clearFeedback();
     const n = Math.max(1, Math.min(eligibleForCurrentTarget.length, Number.parseInt(rawCount, 10) || 1));
     setSelectedIds(new Set(eligibleForCurrentTarget.slice(-n).map((it) => it.id)));
   };
 
   const toggleInstallment = (id: string) => {
-    setFormError(null);
+    if (isAnticipateLocked) return;
+    clearFeedback();
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -300,11 +267,22 @@ export function CreditAnticipationModal({
         : null;
 
     const selectedSet = new Set(selectedInstallments.map((it) => it.id));
-    const afterCycles = openBefore.map((it) => (selectedSet.has(it.id) ? targetCycle : it.invoiceCycle));
+    const afterCycles = openBefore
+      .map((it) => {
+        if (!selectedSet.has(it.id)) {
+          return parseCentsBigInt(it.remainingCents) > 0n ? it.invoiceCycle : null;
+        }
+        const remBefore = parseCentsBigInt(it.remainingCents);
+        const discAlloc = parseCentsBigInt(discountDistribution[it.id] ?? "0");
+        const remAfter = remBefore > discAlloc ? remBefore - discAlloc : 0n;
+        return remAfter > 0n ? targetCycle : null;
+      })
+      .filter((c): c is string => c !== null);
+
     const endCycleAfter =
-      afterCycles.length > 0
-        ? afterCycles.reduce((max, c) => (compareYearMonths(c, max) > 0 ? c : max), afterCycles[0]!)
-        : null;
+      purchaseRemainingAfter === 0n || afterCycles.length === 0
+        ? null
+        : afterCycles.reduce((max, c) => (compareYearMonths(c, max) > 0 ? c : max), afterCycles[0]!);
 
     return {
       targetBeforeCents,
@@ -322,25 +300,31 @@ export function CreditAnticipationModal({
     selectedTargetOption,
     netAnticipatedBig,
     effectiveDiscountBig,
+    discountDistribution,
     invoiceByCycle,
     orderedInstallments,
   ]);
 
   const canSubmit = Boolean(
     purchase &&
+      !card?.archived &&
       targetCycle &&
       selectedTargetOption &&
       !selectedTargetOption.isDisabled &&
       selectedInstallments.length > 0 &&
       discountValid &&
       (!selectedTargetOption.isClosed || confirmClosed) &&
-      !isPending,
+      !isAnticipateLocked,
   );
 
-  const handleSubmitAnticipation = (e: FormEvent) => {
+  const handleSubmitAnticipation = async (e: FormEvent) => {
     e.preventDefault();
-    if (!purchase || isPending) return;
-    setFormError(null);
+    if (!purchase || isAnticipateLocked) return;
+    clearFeedback();
+    if (card?.archived) {
+      setFormError("Cartão arquivado. Desarquive-o antes de antecipar parcelas.");
+      return;
+    }
     if (selectedInstallments.length === 0) {
       setFormError("Selecione ao menos uma parcela futura elegível.");
       return;
@@ -371,9 +355,11 @@ export function CreditAnticipationModal({
       })),
     ];
 
-    onExecuteCommand({
+    const outcome = await onSubmitFrozen({
+      scopeKey: anticipateScopeKey,
       command: "creditPurchase.anticipateInstallments",
-      operationId: submitOpId,
+      label: `Antecipar parcelas — ${purchase.description}`,
+      expectedRevisions: revs,
       payload: {
         id: newClientUuid(),
         purchaseId: purchase.id,
@@ -385,44 +371,51 @@ export function CreditAnticipationModal({
         note: note.trim() || null,
         confirmClosedInvoiceAdjustment: selectedTargetOption.isClosed ? confirmClosed : false,
       },
-      revs,
-      onSuccess: () => {
-        setSubmitOpId(newClientUuid());
-        onClose();
-      },
     });
+    if (outcome === "applied") {
+      onClose();
+    } else if (outcome === "conflict") {
+      setConfirmClosed(false);
+    }
   };
 
-  const handleConfirmReverse = (e: FormEvent) => {
+  const handleConfirmReverse = async (e: FormEvent) => {
     e.preventDefault();
     if (!purchase || !reversingAnt || isPending) return;
+    if (card?.archived) return;
+    const revScopeKey = `cc-reverse:${purchase.id}:${reversingAnt.id}`;
+    const revChannel = getChannelEntry(revScopeKey);
+    if (revChannel.status === "submitting" || revChannel.status === "unknown_outcome") return;
     const affectedInsts = orderedInstallments.filter((inst) =>
       reversingAnt.items.some((item) => item.installmentId === inst.id),
     );
     const revs: ExpectedRevision[] = [
       { type: "credit_installment_anticipation", id: reversingAnt.id, revision: reversingAnt.revision },
       { type: "credit_purchase", id: purchase.id, revision: purchase.revision },
+      ...(card ? [{ type: "credit_card", id: card.id, revision: card.revision }] : []),
       ...affectedInsts.map((inst) => ({
         type: "credit_installment",
         id: inst.id,
         revision: inst.revision,
       })),
     ];
-    onExecuteCommand({
+    const outcome = await onSubmitFrozen({
+      scopeKey: revScopeKey,
       command: "creditPurchase.reverseAnticipation",
+      label: `Reverter antecipação — ${purchase.description}`,
+      expectedRevisions: revs,
       payload: {
         anticipationId: reversingAnt.id,
         purchaseId: purchase.id,
         reason: reverseReason.trim() || null,
         confirmClosedInvoiceAdjustment: reverseConfirmClosed,
       },
-      revs,
-      onSuccess: () => {
-        setReversingAnt(null);
-        setReverseReason("");
-        setReverseConfirmClosed(false);
-      },
     });
+    if (outcome === "applied") {
+      setReversingAnt(null);
+      setReverseReason("");
+      setReverseConfirmClosed(false);
+    }
   };
 
   const anticipations = purchase?.anticipations ?? [];
@@ -431,9 +424,14 @@ export function CreditAnticipationModal({
     const cycles = new Set([reversingAnt.targetCycle, ...reversingAnt.items.map((it) => it.fromCycle)]);
     return [...cycles].some((c) => {
       const inv = invoiceByCycle.get(c);
-      return inv ? inv.closingDate <= todayIso : false;
+      const effectiveClosingDate = inv
+        ? inv.closingDate
+        : card
+          ? computeCycleWindowIso(c, card.closingDay, card.dueDay).closingDate
+          : null;
+      return effectiveClosingDate ? effectiveClosingDate <= todayIso : false;
     });
-  }, [reversingAnt, invoiceByCycle, todayIso]);
+  }, [reversingAnt, invoiceByCycle, card, todayIso]);
 
   return (
     <Modal
@@ -485,9 +483,59 @@ export function CreditAnticipationModal({
 
           {activeTab === "anticipate" ? (
             <form onSubmit={handleSubmitAnticipation} className="space-y-4">
-              {formError && (
-                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
-                  {formError}
+              {card?.archived && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+                >
+                  Cartão arquivado. Desarquive o cartão antes de antecipar parcelas.
+                </div>
+              )}
+
+              {(anticipateChannel.status === "unknown_outcome" ||
+                (anticipateChannel.status === "submitting" && Boolean(anticipateChannel.frozen))) && (
+                <div
+                  role="alert"
+                  className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+                >
+                  <p className="font-semibold">
+                    Resultado ainda não confirmado no servidor (solicitação preservada)
+                  </p>
+                  {anticipateChannel.errorMessage && <p>{anticipateChannel.errorMessage}</p>}
+                  <p className="font-mono text-[11px] opacity-80">
+                    operationId: {anticipateChannel.frozen?.operationId}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={isAnticipateSubmitting}
+                    onClick={async () => {
+                      const outcome = await onVerifyOrRetry(anticipateScopeKey);
+                      if (outcome === "applied") onClose();
+                    }}
+                    className={btnPrimary}
+                  >
+                    {isAnticipateSubmitting
+                      ? "Verificando no servidor..."
+                      : "Verificar status / Reenviar mesma operação"}
+                  </button>
+                </div>
+              )}
+
+              {anticipateChannel.status === "conflict" && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+                >
+                  <strong>Conflito de revisão detectado:</strong> {anticipateChannel.errorMessage} Os valores foram atualizados; revise a prévia antes de confirmar novamente.
+                </div>
+              )}
+
+              {(formError || anticipateChannel.status === "business_rejected") && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200"
+                >
+                  {formError ?? anticipateChannel.errorMessage}
                 </div>
               )}
 
@@ -501,6 +549,7 @@ export function CreditAnticipationModal({
                     id="cc-ant-target"
                     value={targetCycle}
                     onChange={(e) => handleTargetCycleChange(e.target.value)}
+                    disabled={isAnticipateLocked}
                     className={inputCls}
                     required
                   >
@@ -510,7 +559,7 @@ export function CreditAnticipationModal({
                         {formatYearMonthPt(opt.cycle)}
                         {opt.invoice
                           ? ` — atual ${formatCentsBrl(opt.invoice.netTotalCents, hideValues)}`
-                          : " — nova fatura (R$ 0,00)"}
+                          : ` — nova fatura (${formatCentsBrl("0", hideValues)})`}
                         {opt.isClosed && !opt.isDisabled ? " (Fechada)" : ""}
                         {opt.disabledReason ? ` (${opt.disabledReason})` : ""}
                       </option>
@@ -525,9 +574,10 @@ export function CreditAnticipationModal({
                   <input
                     id="cc-ant-discount"
                     value={discountInput}
+                    disabled={isAnticipateLocked}
                     onChange={(e) => {
                       setDiscountInput(e.target.value);
-                      setFormError(null);
+                      clearFeedback();
                     }}
                     className={inputCls}
                     placeholder="0,00"
@@ -548,7 +598,11 @@ export function CreditAnticipationModal({
                     type="date"
                     required
                     value={antDate}
-                    onChange={(e) => setAntDate(e.target.value)}
+                    disabled={isAnticipateLocked}
+                    onChange={(e) => {
+                      setAntDate(e.target.value);
+                      clearFeedback();
+                    }}
                     className={inputCls}
                   />
                 </div>
@@ -559,7 +613,11 @@ export function CreditAnticipationModal({
                   <input
                     type="checkbox"
                     checked={confirmClosed}
-                    onChange={(e) => setConfirmClosed(e.target.checked)}
+                    disabled={isAnticipateLocked}
+                    onChange={(e) => {
+                      setConfirmClosed(e.target.checked);
+                      clearFeedback();
+                    }}
                     className="mt-0.5"
                   />
                   <span>
@@ -574,7 +632,7 @@ export function CreditAnticipationModal({
                   <button
                     type="button"
                     onClick={selectAllEligible}
-                    disabled={eligibleForCurrentTarget.length === 0}
+                    disabled={isAnticipateLocked || eligibleForCurrentTarget.length === 0}
                     className={btnSecondary}
                   >
                     Antecipar todas ({eligibleForCurrentTarget.length})
@@ -589,13 +647,14 @@ export function CreditAnticipationModal({
                       min={1}
                       max={Math.max(1, eligibleForCurrentTarget.length)}
                       value={lastNInput}
+                      disabled={isAnticipateLocked}
                       onChange={(e) => selectLastN(e.target.value)}
                       className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                     <button
                       type="button"
                       onClick={() => selectLastN(lastNInput)}
-                      disabled={eligibleForCurrentTarget.length === 0}
+                      disabled={isAnticipateLocked || eligibleForCurrentTarget.length === 0}
                       className={btnSecondary}
                     >
                       Aplicar últimas
@@ -604,8 +663,9 @@ export function CreditAnticipationModal({
                 </div>
                 <button
                   type="button"
+                  disabled={isAnticipateLocked}
                   onClick={() => setSelectedIds(new Set())}
-                  className="text-slate-500 hover:underline"
+                  className="text-slate-500 hover:underline disabled:opacity-50"
                 >
                   Limpar seleção
                 </button>
@@ -644,7 +704,7 @@ export function CreditAnticipationModal({
                               type="checkbox"
                               aria-label={`Selecionar parcela ${inst.sequence}/${purchase.installmentCount}`}
                               checked={checked}
-                              disabled={!eligible}
+                              disabled={!eligible || isAnticipateLocked}
                               onChange={() => toggleInstallment(inst.id)}
                             />
                           </td>
@@ -693,7 +753,11 @@ export function CreditAnticipationModal({
                 <input
                   id="cc-ant-note"
                   value={note}
-                  onChange={(e) => setNote(e.target.value)}
+                  disabled={isAnticipateLocked}
+                  onChange={(e) => {
+                    setNote(e.target.value);
+                    clearFeedback();
+                  }}
                   className={inputCls}
                   placeholder="Ex.: Antecipação solicitada no app do banco com desconto"
                 />
@@ -762,10 +826,10 @@ export function CreditAnticipationModal({
                     <div className="rounded-xl bg-white p-2.5 dark:bg-slate-900">
                       <p className="text-[11px] text-slate-500">Previsão de término</p>
                       <p className="font-semibold tabular-nums">
-                        {preview.endCycleBefore ? formatYearMonthPt(preview.endCycleBefore) : "—"}{" "}
+                        {preview.endCycleBefore ? formatYearMonthPt(preview.endCycleBefore) : "Quitada"}{" "}
                         <ArrowRight className="inline h-3 w-3 text-slate-400" />{" "}
                         <span className="text-emerald-700 dark:text-emerald-400">
-                          {preview.endCycleAfter ? formatYearMonthPt(preview.endCycleAfter) : "—"}
+                          {preview.endCycleAfter ? formatYearMonthPt(preview.endCycleAfter) : "Quitada"}
                         </span>
                       </p>
                     </div>
@@ -844,7 +908,12 @@ export function CreditAnticipationModal({
                         </div>
                         {ant.status === "ACTIVE" && (
                           <div className="text-right">
-                            {ant.canReverse ? (
+                            {card?.archived ? (
+                              <div className="max-w-xs rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-left text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                                <AlertTriangle className="mr-1 inline h-3 w-3" aria-hidden="true" />
+                                Desarquive o cartão para desfazer antecipações.
+                              </div>
+                            ) : ant.canReverse ? (
                               <button
                                 type="button"
                                 onClick={() => {
@@ -883,57 +952,124 @@ export function CreditAnticipationModal({
                         ))}
                       </div>
 
-                      {reversingAnt?.id === ant.id && (
-                        <form
-                          onSubmit={handleConfirmReverse}
-                          className="mt-3 space-y-2 rounded-xl border border-rose-200 bg-white p-3 dark:border-rose-900 dark:bg-slate-900"
-                        >
-                          <p className="font-semibold text-rose-700 dark:text-rose-300">
-                            Confirmar reversão da antecipação
-                          </p>
-                          <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                            As parcelas retornarão às suas faturas originais e os descontos desta antecipação serão removidos, preservando o registro no histórico.
-                          </p>
-                          <div>
-                            <label htmlFor="cc-rev-reason" className={labelCls}>
-                              Motivo da reversão (opcional)
-                            </label>
-                            <input
-                              id="cc-rev-reason"
-                              value={reverseReason}
-                              onChange={(e) => setReverseReason(e.target.value)}
-                              className={inputCls}
-                              placeholder="Ex.: Desistência da antecipação"
-                            />
-                          </div>
-                          {reversingInvolvesClosed && (
-                            <label className="flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-200">
+                      {(() => {
+                        const revScopeKey = `cc-reverse:${purchase.id}:${ant.id}`;
+                        const revChannel = getChannelEntry(revScopeKey);
+                        const isRevLocked =
+                          revChannel.status === "submitting" ||
+                          revChannel.status === "unknown_outcome" ||
+                          isPending;
+                        const showBox =
+                          reversingAnt?.id === ant.id || revChannel.status === "unknown_outcome";
+                        if (!showBox) return null;
+                        return (
+                          <form
+                            onSubmit={handleConfirmReverse}
+                            className="mt-3 space-y-2 rounded-xl border border-rose-200 bg-white p-3 dark:border-rose-900 dark:bg-slate-900"
+                          >
+                            <p className="font-semibold text-rose-700 dark:text-rose-300">
+                              Confirmar reversão da antecipação
+                            </p>
+                            {(revChannel.status === "unknown_outcome" ||
+                              (revChannel.status === "submitting" && Boolean(revChannel.frozen))) && (
+                              <div
+                                role="alert"
+                                className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+                              >
+                                <p className="font-semibold">
+                                  Reversão ainda não confirmada no servidor
+                                </p>
+                                {revChannel.errorMessage && <p>{revChannel.errorMessage}</p>}
+                                <button
+                                  type="button"
+                                  disabled={revChannel.status === "submitting"}
+                                  onClick={async () => {
+                                    const outcome = await onVerifyOrRetry(revScopeKey);
+                                    if (outcome === "applied") {
+                                      setReversingAnt(null);
+                                      setReverseReason("");
+                                      setReverseConfirmClosed(false);
+                                    }
+                                  }}
+                                  className={btnPrimary}
+                                >
+                                  {revChannel.status === "submitting"
+                                    ? "Verificando no servidor..."
+                                    : "Verificar status / Reenviar mesma reversão"}
+                                </button>
+                              </div>
+                            )}
+                            {revChannel.status === "conflict" && (
+                              <div
+                                role="alert"
+                                className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+                              >
+                                <strong>Conflito de revisão:</strong> {revChannel.errorMessage}
+                              </div>
+                            )}
+                            {revChannel.status === "business_rejected" && (
+                              <div
+                                role="alert"
+                                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+                              >
+                                {revChannel.errorMessage}
+                              </div>
+                            )}
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                              As parcelas retornarão às suas faturas originais e os descontos desta antecipação serão removidos, preservando o registro no histórico.
+                            </p>
+                            <div>
+                              <label htmlFor="cc-rev-reason" className={labelCls}>
+                                Motivo da reversão (opcional)
+                              </label>
                               <input
-                                type="checkbox"
-                                checked={reverseConfirmClosed}
-                                onChange={(e) => setReverseConfirmClosed(e.target.checked)}
+                                id="cc-rev-reason"
+                                value={reverseReason}
+                                disabled={isRevLocked}
+                                onChange={(e) => {
+                                  setReverseReason(e.target.value);
+                                  onDismissChannel(revScopeKey);
+                                }}
+                                className={inputCls}
+                                placeholder="Ex.: Desistência da antecipação"
                               />
-                              Confirmo a reversão envolvendo fatura já fechada.
-                            </label>
-                          )}
-                          <div className="flex justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setReversingAnt(null)}
-                              className={btnSecondary}
-                            >
-                              Cancelar
-                            </button>
-                            <button
-                              type="submit"
-                              disabled={isPending || (reversingInvolvesClosed && !reverseConfirmClosed)}
-                              className={btnDanger}
-                            >
-                              Confirmar reversão
-                            </button>
-                          </div>
-                        </form>
-                      )}
+                            </div>
+                            {reversingInvolvesClosed && (
+                              <label className="flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-200">
+                                <input
+                                  type="checkbox"
+                                  checked={reverseConfirmClosed}
+                                  disabled={isRevLocked}
+                                  onChange={(e) => {
+                                    setReverseConfirmClosed(e.target.checked);
+                                    onDismissChannel(revScopeKey);
+                                  }}
+                                />
+                                Confirmo a reversão envolvendo fatura já fechada.
+                              </label>
+                            )}
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDismissChannel(revScopeKey);
+                                  setReversingAnt(null);
+                                }}
+                                className={btnSecondary}
+                              >
+                                Cancelar
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={isRevLocked || (reversingInvolvesClosed && !reverseConfirmClosed)}
+                                className={btnDanger}
+                              >
+                                Confirmar reversão
+                              </button>
+                            </div>
+                          </form>
+                        );
+                      })()}
                     </div>
                   ))}
                 </div>

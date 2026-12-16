@@ -23,6 +23,7 @@ import {
   labelCls,
 } from "../../components/ui";
 import { useUiPreferences } from "../../components/UiPreferencesContext";
+import { useIdempotentCommandRegistry } from "../../lib/idempotentCommand";
 import {
   centsToInputValue,
   formatCentsBrl,
@@ -110,6 +111,18 @@ export function LoansPage() {
     onError: (err) => {
       setSuccess(null);
       setError(err);
+    },
+  });
+
+  const antCommandRegistry = useIdempotentCommandRegistry({
+    onApplied: async (res) => {
+      setError(null);
+      await invalidateAllFinancialQueries(queryClient);
+      setSuccess(`Operação de antecipação em empréstimo registrada (commit #${res.commitCursor ?? "—"}).`);
+    },
+    onConflict: async () => {
+      setSuccess(null);
+      await invalidateAllFinancialQueries(queryClient);
     },
   });
 
@@ -408,11 +421,11 @@ export function LoansPage() {
                               </button>
                             )}
                             {inst.payments.map((p) =>
-                              p.anticipationId ? (
+                              p.anticipationId || inst.isAnticipated ? (
                                 <span
                                   key={p.id}
                                   className="text-[10px] text-slate-500"
-                                  title="Reverta a operação completa no histórico de antecipações"
+                                  title="Parcela vinculada a antecipação agrupada: reverta a operação no histórico"
                                 >
                                   Via antecipação
                                 </span>
@@ -521,47 +534,105 @@ export function LoansPage() {
                           ))}
                         </div>
 
-                        {reversingAnt?.antId === ant.id && (
-                          <div className="mt-3 space-y-2 rounded-xl border border-rose-200 bg-white p-3 dark:border-rose-900 dark:bg-slate-900">
-                            <p className="font-semibold text-rose-700 dark:text-rose-300">
-                              Confirmar reversão integral da antecipação
-                            </p>
-                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                              Todos os pagamentos, saídas de caixa e descontos vinculados a esta antecipação serão revertidos atomicamente, preservando o registro no histórico.
-                            </p>
-                            <div>
-                              <label htmlFor="ln-rev-reason" className={labelCls}>
-                                Motivo da reversão (opcional)
-                              </label>
-                              <input
-                                id="ln-rev-reason"
-                                value={reverseReason}
-                                onChange={(e) => setReverseReason(e.target.value)}
-                                className={inputCls}
-                                placeholder="Ex.: Lançamento incorreto"
-                              />
-                            </div>
-                            <div className="flex justify-end gap-2">
-                              <button
-                                type="button"
-                                onClick={() => setReversingAnt(null)}
-                                className={btnSecondary}
-                              >
-                                Cancelar
-                              </button>
-                              <button
-                                type="button"
-                                disabled={commandMutation.isPending}
-                                onClick={() =>
-                                  commandMutation.mutate(
-                                    {
+                        {(() => {
+                          const revScopeKey = `loan-reverse:${loan.id}:${ant.id}`;
+                          const revChannel = antCommandRegistry.getEntry(revScopeKey);
+                          const isRevLocked =
+                            revChannel.status === "submitting" ||
+                            revChannel.status === "unknown_outcome" ||
+                            commandMutation.isPending;
+                          const showBox =
+                            reversingAnt?.antId === ant.id || revChannel.status === "unknown_outcome";
+                          if (!showBox) return null;
+                          return (
+                            <div className="mt-3 space-y-2 rounded-xl border border-rose-200 bg-white p-3 dark:border-rose-900 dark:bg-slate-900">
+                              <p className="font-semibold text-rose-700 dark:text-rose-300">
+                                Confirmar reversão integral da antecipação
+                              </p>
+                              {(revChannel.status === "unknown_outcome" ||
+                                (revChannel.status === "submitting" && Boolean(revChannel.frozen))) && (
+                                <div
+                                  role="alert"
+                                  className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-100"
+                                >
+                                  <p className="font-semibold">
+                                    Reversão ainda não confirmada no servidor
+                                  </p>
+                                  {revChannel.errorMessage && <p>{revChannel.errorMessage}</p>}
+                                  <button
+                                    type="button"
+                                    disabled={revChannel.status === "submitting"}
+                                    onClick={async () => {
+                                      const outcome = await antCommandRegistry.verifyOrRetry(revScopeKey);
+                                      if (outcome === "applied") {
+                                        setReversingAnt(null);
+                                        setReverseReason("");
+                                      }
+                                    }}
+                                    className={btnPrimary}
+                                  >
+                                    {revChannel.status === "submitting"
+                                      ? "Verificando no servidor..."
+                                      : "Verificar status / Reenviar mesma reversão"}
+                                  </button>
+                                </div>
+                              )}
+                              {revChannel.status === "conflict" && (
+                                <div
+                                  role="alert"
+                                  className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+                                >
+                                  <strong>Conflito de revisão:</strong> {revChannel.errorMessage}
+                                </div>
+                              )}
+                              {revChannel.status === "business_rejected" && (
+                                <div
+                                  role="alert"
+                                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+                                >
+                                  {revChannel.errorMessage}
+                                </div>
+                              )}
+                              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                                Todos os pagamentos, saídas de caixa e descontos vinculados a esta antecipação serão revertidos atomicamente, preservando o registro no histórico.
+                              </p>
+                              <div>
+                                <label htmlFor="ln-rev-reason" className={labelCls}>
+                                  Motivo da reversão (opcional)
+                                </label>
+                                <input
+                                  id="ln-rev-reason"
+                                  value={reverseReason}
+                                  disabled={isRevLocked}
+                                  onChange={(e) => {
+                                    setReverseReason(e.target.value);
+                                    antCommandRegistry.dismissFeedback(revScopeKey);
+                                  }}
+                                  className={inputCls}
+                                  placeholder="Ex.: Lançamento incorreto"
+                                />
+                              </div>
+                              <div className="flex justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    antCommandRegistry.dismissFeedback(revScopeKey);
+                                    setReversingAnt(null);
+                                  }}
+                                  className={btnSecondary}
+                                >
+                                  Cancelar
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isRevLocked}
+                                  onClick={async () => {
+                                    if (!reversingAnt) return;
+                                    const outcome = await antCommandRegistry.submitNew({
+                                      scopeKey: revScopeKey,
                                       command: "loan.reverseAnticipation",
-                                      payload: {
-                                        anticipationId: reversingAnt.antId,
-                                        loanId: reversingAnt.loanId,
-                                        reason: reverseReason.trim() || null,
-                                      },
-                                      revs: [
+                                      label: `Reverter antecipação — ${loan.name}`,
+                                      expectedRevisions: [
                                         {
                                           type: "loan_installment_anticipation",
                                           id: reversingAnt.antId,
@@ -573,17 +644,25 @@ export function LoansPage() {
                                           revision: reversingAnt.loanRevision,
                                         },
                                       ],
-                                    },
-                                    { onSuccess: () => setReversingAnt(null) },
-                                  )
-                                }
-                                className={btnDanger}
-                              >
-                                Confirmar reversão
-                              </button>
+                                      payload: {
+                                        anticipationId: reversingAnt.antId,
+                                        loanId: reversingAnt.loanId,
+                                        reason: reverseReason.trim() || null,
+                                      },
+                                    });
+                                    if (outcome === "applied") {
+                                      setReversingAnt(null);
+                                      setReverseReason("");
+                                    }
+                                  }}
+                                  className={btnDanger}
+                                >
+                                  Confirmar reversão
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     ))}
                   </div>
@@ -734,10 +813,11 @@ export function LoansPage() {
         activeAccounts={activeAccounts}
         hideValues={hideValues}
         isPending={commandMutation.isPending}
+        getChannelEntry={antCommandRegistry.getEntry}
+        onSubmitFrozen={antCommandRegistry.submitNew}
+        onVerifyOrRetry={antCommandRegistry.verifyOrRetry}
+        onDismissChannel={antCommandRegistry.dismissFeedback}
         onClose={() => setAnticipateLoanId(null)}
-        onExecuteCommand={({ command, payload, revs, operationId, onSuccess }) =>
-          commandMutation.mutate({ command, payload, revs, operationId }, { onSuccess })
-        }
       />
     </div>
   );

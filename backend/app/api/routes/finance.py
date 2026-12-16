@@ -23,6 +23,7 @@ from app.application.command_handlers import (
     evaluate_loan_anticipation_reversal_block,
 )
 from app.application.dataset_service import ensure_dataset_state
+from app.application.sync_service import get_persisted_operation
 from app.application.snapshot_mapper import (
     fmt_time,
     fmt_utc,
@@ -36,6 +37,7 @@ from app.core.security import utc_now
 from app.domain.dates import (
     DateRange,
     YearMonth,
+    format_date_br,
     previous_equivalent_range,
     resolve_period,
     rolling_horizon_end,
@@ -198,6 +200,20 @@ def post_web_command(
 
 
 # ==================== BUSINESS MUTATION ENDPOINTS (ALL ROUTED THROUGH COMMAND BUS + JOURNAL) ====================
+
+
+@router.get("/commands/{operation_id}")
+def get_web_command_operation(
+    operation_id: str,
+    _auth: tuple[OwnerAccount, WebSession] = Depends(require_web_session),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, Any]:
+    try:
+        op_uuid = str(uuid.UUID(operation_id))
+    except ValueError as exc:
+        raise AppError(status_code=422, code="INVALID_OPERATION_ID", message="operationId deve ser UUID válido.") from exc
+    return get_persisted_operation(db, settings, op_uuid)
 
 
 @router.post("/accounts")
@@ -956,6 +972,8 @@ def _serialize_report(report: Any) -> dict[str, Any]:
         "incomeCents": str(report.income_cents),
         "grossExpenseCents": str(report.gross_expense_cents),
         "refundsCents": str(report.refunds_cents),
+        "anticipationDiscountsCents": str(report.anticipation_discounts_cents),
+        "otherDebtReductionsCents": str(report.other_debt_reductions_cents),
         "expenseCents": str(report.expense_cents),
         "realizedExpenseCents": str(report.realized_expense_cents),
         "pendingExpenseCents": str(report.pending_expense_cents),
@@ -972,6 +990,8 @@ def _serialize_report(report: Any) -> dict[str, Any]:
                 "archived": b.archived,
                 "grossCents": str(b.gross_cents),
                 "refundCents": str(b.refund_cents),
+                "anticipationDiscountCents": str(b.anticipation_discount_cents),
+                "otherDebtReductionCents": str(b.other_debt_reduction_cents),
                 "totalCents": str(b.total_cents),
                 "percentage": b.percentage,
                 "itemCount": b.item_count,
@@ -986,6 +1006,8 @@ def _serialize_report(report: Any) -> dict[str, Any]:
                 "archived": b.archived,
                 "grossCents": str(b.gross_cents),
                 "refundCents": str(b.refund_cents),
+                "anticipationDiscountCents": str(b.anticipation_discount_cents),
+                "otherDebtReductionCents": str(b.other_debt_reduction_cents),
                 "totalCents": str(b.total_cents),
                 "percentage": b.percentage,
                 "itemCount": b.item_count,
@@ -1163,8 +1185,6 @@ def _calendar_day_events(
                 }
             )
         for adj in snap.credit_adjustments:
-            if adj.date != day:
-                continue
             p = purchases_by_id.get(adj.purchase_id)
             if p is None:
                 continue
@@ -1175,16 +1195,32 @@ def _calendar_day_events(
             if category_id is not None and p.category_id != category_id:
                 continue
             is_discount = adj.kind == CreditAdjustmentKind.ANTICIPATION_DISCOUNT
-            events.append(
-                {
-                    "id": adj.id,
-                    "kind": "CREDIT_ANTICIPATION_DISCOUNT" if is_discount else "CREDIT_REFUND",
-                    "title": f"{'Desconto antecipação' if is_discount else 'Estorno'}: {p.description}",
-                    "amountCents": str(-adj.amount_cents),
-                    "isIncome": False,
-                    "isPending": False,
-                }
-            )
+            if is_discount:
+                if adj.date > as_of_date or p.date != day:
+                    continue
+                events.append(
+                    {
+                        "id": adj.id,
+                        "kind": "CREDIT_ANTICIPATION_DISCOUNT",
+                        "title": f"Desconto antecipação ({format_date_br(adj.date)}): {p.description}",
+                        "amountCents": str(-adj.amount_cents),
+                        "isIncome": False,
+                        "isPending": False,
+                    }
+                )
+            else:
+                if adj.date != day:
+                    continue
+                events.append(
+                    {
+                        "id": adj.id,
+                        "kind": "CREDIT_REFUND",
+                        "title": f"Estorno: {p.description}",
+                        "amountCents": str(-adj.amount_cents),
+                        "isIncome": False,
+                        "isPending": False,
+                    }
+                )
     else:
         for inv in CreditCardEngine.build_invoice_summaries(snap, as_of_date):
             if inv.invoice.due_date != day:
@@ -1752,6 +1788,8 @@ def _serialize_credit_purchase_summary(
         )
 
     def _inst_anticipation_eligibility(it: Any) -> tuple[bool, str | None]:
+        if ps.card.archived:
+            return (False, "Cartão arquivado.")
         if it.installment.id in active_ant_item_by_inst:
             return (False, "Parcela já antecipada.")
         if it.is_paid:

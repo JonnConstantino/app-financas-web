@@ -156,6 +156,13 @@ def test_installment_anticipation_fixtures_and_catalog_contract() -> None:
     assert "/credit-purchases/{purchaseId}/anticipations/{anticipationId}/reverse" in spec["paths"]
     assert "/loans/{loanId}/anticipations" in spec["paths"]
     assert "/loans/{loanId}/anticipations/{anticipationId}/reverse" in spec["paths"]
+    assert "/commands/{operationId}" in spec["paths"]
+    assert "clientCapabilities" in spec["components"]["schemas"]["PairDeviceRequest"]["properties"]
+    assert "clientCapabilities" in spec["components"]["schemas"]["SyncPushRequest"]["properties"]
+    assert "clientCapabilities" in spec["components"]["schemas"]["SyncBootstrapRequest"]["properties"]
+    assert "requiredCapabilities" in spec["components"]["schemas"]["SyncStatusResponse"]["properties"]
+    assert "settlementGroupId" in by_cmd["loan.settleEarly"]["optionalPayloadFields"]
+    assert (REPO_ROOT / "contracts" / "INSTALLMENT_ANTICIPATION_CORRECTION_SPEC.md").is_file()
 
     fixture = json.loads(
         (REPO_ROOT / "contracts" / "fixtures" / "installment_anticipation_v1.json").read_text(encoding="utf-8")
@@ -169,3 +176,20 @@ def test_installment_anticipation_fixtures_and_catalog_contract() -> None:
         got = distribute_proportional_cents(total_dist, weighted)
         assert {k: str(v) for k, v in got.items()} == case["expectedById"]
         assert sum(got.values()) == total_dist
+
+    custom21 = fixture["customInstallmentPurchase21xExample"]
+    custom_total = parse_cents_string(custom21["purchaseTotalCents"], require_positive=True)
+    custom_amounts = [parse_cents_string(v, require_positive=True) for v in custom21["installmentAmountsCents"]]
+    assert len(custom_amounts) == custom21["installmentCount"] == 21
+    assert sum(custom_amounts) == custom_total
+    assert is_custom_installment_distribution(custom_total, custom_amounts) is True
+    weighted21 = [
+        (f"inst-{seq}", seq, custom_amounts[seq - 1])
+        for seq in custom21["selectedSequences"]
+    ]
+    dist21 = distribute_proportional_cents(parse_cents_string(custom21["discountCents"]), weighted21)
+    assert {str(seq): str(dist21[f"inst-{seq}"]) for seq in custom21["selectedSequences"]} == custom21["expected"]["perSequenceDiscountCents"]
+
+    assert len(fixture["financialReportCanonicalCases"]) >= 2
+    assert len(fixture["reversalAndValidationCases"]) >= 6
+    assert len(fixture["syncCapabilityCompatibilityMatrix"]) >= 3

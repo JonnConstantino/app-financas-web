@@ -256,6 +256,7 @@ class LoanPayment:
     created_at: datetime
     updated_at: datetime
     anticipation_id: str | None = None
+    settlement_group_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -269,6 +270,7 @@ class LoanAdjustment:
     created_at: datetime
     updated_at: datetime
     anticipation_id: str | None = None
+    settlement_group_id: str | None = None
 
 
 @dataclass(frozen=True)
